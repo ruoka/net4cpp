@@ -347,6 +347,76 @@ auto register_http_client_tests()
         require_eq(eof_body, "hello"s);
     };
 
+    test_case("http client skips an interim 1xx and keeps 101, [net][http-client]") = []
+    {
+        if(not network_tests_enabled())
+            return;
+
+        struct answer
+        {
+            std::string error;
+            int status = 0;
+            std::string body;
+        };
+        auto ask = [](std::string payload)
+        {
+            auto door = net::acceptor{"127.0.0.1"sv, "0"sv};
+            door.timeout(2s);
+            auto thread = std::thread{[&door, payload]
+            {
+                try
+                {
+                    auto [stream, host, port] = door.accept();
+                    static_cast<void>(host);
+                    static_cast<void>(port);
+                    stream << payload << net::flush;
+                }
+                catch(...) {}
+            }};
+            auto joined = false;
+            auto finish = [&]
+            {
+                if(joined)
+                    return;
+                door.close();
+                if(thread.joinable())
+                    thread.join();
+                joined = true;
+            };
+            auto result = answer{};
+            try
+            {
+                const auto port_s = std::to_string(door.bound_port());
+                auto res = http::client::request("127.0.0.1"sv, port_s, "GET"sv, "/"sv, {}, {}, 1s, 500ms);
+                result.status = res.status_code;
+                result.body = std::move(res.body);
+            }
+            catch(const std::runtime_error& e)
+            {
+                result.error = e.what();
+            }
+            finish();
+            return result;
+        };
+
+        const auto continued = ask("HTTP/1.1 100 Continue\r\nContent-Length: 4\r\n\r\nHTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"s);
+        require_eq(continued.error, ""s);
+        require_eq(continued.status, 200);
+        require_eq(continued.body, "ping"s);
+
+        const auto switching = ask("HTTP/1.1 101 Switching Protocols\r\nContent-Length: 0\r\n\r\n"s);
+        require_eq(switching.error, ""s);
+        require_eq(switching.status, 101);
+        require_eq(switching.body, ""s);
+
+        auto flood = ""s;
+        for(auto n = 0; n < 9; ++n)
+            flood += "HTTP/1.1 100 Continue\r\n\r\n"s;
+        flood += "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"s;
+        const auto too_many = ask(flood);
+        require_true(too_many.error.contains("interim"sv));
+    };
+
     return 0;
 }
 

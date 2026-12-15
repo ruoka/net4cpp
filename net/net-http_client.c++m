@@ -269,22 +269,34 @@ inline response request(
         if(not stream)
             throw std::runtime_error{"empty HTTP response"};
 
-        auto in = std::istringstream{read_response_head(stream, max_response_head_size)};
-        auto status_line = std::string{};
-        if(not std::getline(in, status_line))
-            throw std::runtime_error{"empty HTTP response"};
-        auto parsed = parse_status_line(std::move(status_line));
-        auto out = response{
-            .status_line = std::move(parsed.status_line),
-            .version = std::move(parsed.version),
-            .status = std::move(parsed.status),
-            .status_code = parsed.status_code,
-            .headers = {},
-            .body = {},
-        };
-        in >> out.headers >> net::crlf;
-        if(not in)
-            throw std::runtime_error{"malformed HTTP response headers"};
+        // A 1xx other than 101 ends at the header block and has no body. 101 is
+        // the final response of a protocol switch. A peer that never sends a
+        // final status cannot stay in this loop.
+        constexpr auto max_interim_responses = 8;
+        auto out = response{};
+        for(auto interim = 0; ; ++interim)
+        {
+            auto in = std::istringstream{read_response_head(stream, max_response_head_size)};
+            auto status_line = std::string{};
+            if(not std::getline(in, status_line))
+                throw std::runtime_error{"empty HTTP response"};
+            auto parsed = parse_status_line(std::move(status_line));
+            out = response{
+                .status_line = std::move(parsed.status_line),
+                .version = std::move(parsed.version),
+                .status = std::move(parsed.status),
+                .status_code = parsed.status_code,
+                .headers = {},
+                .body = {},
+            };
+            in >> out.headers >> net::crlf;
+            if(not in)
+                throw std::runtime_error{"malformed HTTP response headers"};
+            if(out.status_code < 100 or out.status_code >= 200 or out.status_code == 101)
+                break;
+            if(interim >= max_interim_responses)
+                throw std::runtime_error{"too many interim HTTP responses"};
+        }
         try
         {
             out.body = read_body(stream, out.headers, max_response_body_size);
