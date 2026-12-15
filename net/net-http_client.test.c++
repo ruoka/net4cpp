@@ -279,6 +279,74 @@ auto register_http_client_tests()
         }
     };
 
+    test_case("http client refuses an oversized head, an oversized body, and Transfer-Encoding, [net][http-client]") = []
+    {
+        if(not network_tests_enabled())
+            return;
+
+        auto ask = [](std::string payload, std::size_t max_head, std::size_t max_body)
+        {
+            auto door = net::acceptor{"127.0.0.1"sv, "0"sv};
+            door.timeout(2s);
+            auto thread = std::thread{[&door, payload]
+            {
+                try
+                {
+                    auto [stream, host, port] = door.accept();
+                    static_cast<void>(host);
+                    static_cast<void>(port);
+                    stream << payload << net::flush;
+                }
+                catch(...) {}
+            }};
+            auto joined = false;
+            auto finish = [&]
+            {
+                if(joined)
+                    return;
+                door.close();
+                if(thread.joinable())
+                    thread.join();
+                joined = true;
+            };
+            auto error = ""s;
+            auto body = ""s;
+            try
+            {
+                const auto port_s = std::to_string(door.bound_port());
+                auto res = http::client::request("127.0.0.1"sv, port_s, "GET"sv, "/"sv, {}, {}, 1s, 500ms, max_head, max_body);
+                body = std::move(res.body);
+            }
+            catch(const std::runtime_error& e)
+            {
+                error = e.what();
+            }
+            finish();
+            return std::pair{error, body};
+        };
+
+        const auto huge_head = "HTTP/1.1 200 OK\r\nX-Padding: "s + std::string(80, 'a') + "\r\n\r\n"s;
+        const auto [head_error, head_body] = ask(huge_head, 32, 1024);
+        static_cast<void>(head_body);
+        require_true(head_error.contains("headers too large"sv));
+
+        const auto [body_error, body_text] = ask("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"s, 1024, 8);
+        static_cast<void>(body_text);
+        require_true(body_error.contains("body too large"sv));
+
+        const auto [te_error, te_body] = ask("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"s, 1024, 1024);
+        static_cast<void>(te_body);
+        require_true(te_error.contains("Transfer-Encoding"sv));
+
+        const auto [ok_error, ok_body] = ask("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"s, 1024, 1024);
+        require_eq(ok_error, ""s);
+        require_eq(ok_body, "ping"s);
+
+        const auto [eof_error, eof_body] = ask("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello"s, 1024, 1024);
+        require_eq(eof_error, ""s);
+        require_eq(eof_body, "hello"s);
+    };
+
     return 0;
 }
 
