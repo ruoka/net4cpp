@@ -41,10 +41,10 @@ modules-era cut. Prior tags `v1.0` / `v2.0` / `v2.1` are historical.
 Pin `v3.6.0` (or a later tag / deliberate commit). Nested `deps/tester` must match the
 parent tree’s tester pin — see
 [YarDB versioning](https://github.com/ruoka/YarDB/blob/master/docs/versioning.md).
-`deps/tester` is `b798ab8` (tester [`v3.1.0`](https://github.com/ruoka/tester/releases/tag/v3.1.0)
-plus the macOS time-zone database note). `deps/cryptic` is `9c02ceb`: cryptic
+`deps/tester` is `f6cd8b6` (tester [`v3.1.1`](https://github.com/ruoka/tester/releases/tag/v3.1.1)).
+`deps/cryptic` is `fa3585b`: cryptic
 [`v3.0.2`](https://github.com/ruoka/cryptic/releases/tag/v3.0.2) plus the Debian trixie /
-Clang 21 Dev Container commit and that same tester pin. No cryptic SemVer bump.
+Clang 21 Dev Container commit and that tester pin. No cryptic SemVer bump.
 `import net` does not re-export it.
 
 ## What is public
