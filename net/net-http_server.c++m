@@ -1680,6 +1680,58 @@ private:
                         break;
                     }
 
+                    // Upgrade takes over the stream without reading an HTTP body.
+                    // A non-zero Content-Length leaves those octets buffered; they
+                    // would be parsed as the first client WebSocket frames.
+                    // Content-Length: 0 is harmless and still allowed.
+                    if(hs.contains("content-length"))
+                    {
+                        auto upgrade_cl_ok = true;
+                        long long upgrade_cl = 0;
+                        try
+                        {
+                            upgrade_cl = utils::stoll(hs["content-length"]);
+                            if(upgrade_cl < 0)
+                                upgrade_cl_ok = false;
+                        }
+                        catch(const std::exception&)
+                        {
+                            upgrade_cl_ok = false;
+                        }
+
+                        if(not upgrade_cl_ok or upgrade_cl > 0)
+                        {
+                            const auto request_duration = duration_cast<milliseconds>(system_clock::now() - request_start).count();
+                            net::slog << net::warning("HTTP_WEBSOCKET_BODY_REJECTED")
+                                      << "WebSocket upgrade with Content-Length body rejected from "
+                                      << endpoint << ":" << port
+                                      << std::pair{"ip"sv, endpoint}
+                                      << std::pair{"port", port}
+                                      << std::pair{"method", method}
+                                      << std::pair{"uri", std::string{uri}}
+                                      << std::pair{"content_length_str", hs["content-length"]}
+                                      << std::pair{"status", status_bad_request}
+                                      << std::pair{"request_id", request_id}
+                                      << std::pair{"duration_ms", request_duration}
+                                      << net::flush;
+                            stream << "HTTP/1.1 " << status_bad_request << net::crlf
+                                   << "Date: " << date() << net::crlf
+                                   << server_header()
+                                   << "X-Content-Type-Options: nosniff" << net::crlf
+                                   << "Referrer-Policy: no-referrer" << net::crlf
+                                   << "Permissions-Policy: camera=(), microphone=(), geolocation=()" << net::crlf;
+                            if(m_frame_options)
+                            {
+                                stream << "X-Frame-Options: DENY" << net::crlf;
+                            }
+                            stream << "Content-Type: " << m_content_type << net::crlf
+                                   << "Content-Length: 0" << net::crlf
+                                   << "Connection: close" << net::crlf
+                                   << net::crlf << net::flush;
+                            break;
+                        }
+                    }
+
                     // Same optional gate as SSE. Absent by default so non-browser
                     // clients that send no Origin still upgrade. A browser-facing
                     // route installs a gate that rejects a missing or unlisted Origin.
