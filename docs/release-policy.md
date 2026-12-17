@@ -1,9 +1,18 @@
 # Release Policy
 
-## Current status: v3.5.0
+## Current status: v3.6.0
 
-**[`v3.5.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.5.0)** (25 October 2026) is the
-current SemVer tag for the Clang 21 + libc++ modules consume surface (`import net;`).
+**[`v3.6.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.6.0)** (17 December 2026)
+carries a W3C traceparent on slog and on HTTP. A request adopts a traceparent or
+starts one, and the client forwards the current trace. A missing header still serves
+the request. Since v3.5.0 the client also keeps an idle connection to each host, lets
+a handler `Content-Type` replace the route media type, caps a response before
+allocating it, and discards an interim `1xx` before the final response.
+`endpointbuf::wait_for` counts bytes already in the get area. URL encoding stays on
+the ASCII unreserved set. A rate-limit decision is recorded before empty keys are
+erased. A WebSocket upgrade that carries a `Content-Length` body is rejected.
+**[`v3.5.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.5.0)** (25 October 2026)
+is the previous minor on the Clang 21 + libc++ modules consume surface (`import net;`).
 The WebSocket handshake uses cryptic v3.0.0 for the accept hash and the random key.
 `import net` does not re-export cryptic, and `http::base64` is unchanged.
 `http::client::request` takes an `io_timeout` that bounds reads and writes after
@@ -29,12 +38,14 @@ a 128-connection cap, and browser policy headers.
 previous patch. [`v3.0.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.0.0) was the first
 modules-era cut. Prior tags `v1.0` / `v2.0` / `v2.1` are historical.
 
-Pin `v3.5.0` (or a later tag / deliberate commit). Nested `deps/tester` must match the
+Pin `v3.6.0` (or a later tag / deliberate commit). Nested `deps/tester` must match the
 parent tree’s tester pin — see
 [YarDB versioning](https://github.com/ruoka/YarDB/blob/master/docs/versioning.md).
-`deps/cryptic` is pinned to cryptic [`v3.0.2`](https://github.com/ruoka/cryptic/releases/tag/v3.0.2)
-plus the Debian trixie / Clang 21 Dev Container commit (`5e8b051`) for the WebSocket
-handshake. No cryptic SemVer bump — docs/CI hygiene only. `import net` does not re-export it.
+`deps/tester` is `b798ab8` (tester [`v3.1.0`](https://github.com/ruoka/tester/releases/tag/v3.1.0)
+plus the macOS time-zone database note). `deps/cryptic` is `9c02ceb`: cryptic
+[`v3.0.2`](https://github.com/ruoka/cryptic/releases/tag/v3.0.2) plus the Debian trixie /
+Clang 21 Dev Container commit and that same tester pin. No cryptic SemVer bump.
+`import net` does not re-export it.
 
 ## What is public
 
