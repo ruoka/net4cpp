@@ -608,6 +608,23 @@ auto register_mcp_tests()
             require_true(modern.has_value());
             check_contains(*modern, R"("protocolVersion":"2025-11-25")");
 
+            const auto legacy = handle_json_rpc(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})",
+                info,
+                list,
+                call);
+            require_true(legacy.has_value());
+            check_contains(*legacy, R"("protocolVersion":"2024-11-05")");
+
+            const auto streamable = handle_json_rpc(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})",
+                info,
+                list,
+                call,
+                latest_protocol_version);
+            require_true(streamable.has_value());
+            check_contains(*streamable, R"("protocolVersion":"2025-11-25")");
+
             check_false(handle_json_rpc(
                 R"({"jsonrpc":"2.0","method":"notifications/initialized"})",
                 info,
@@ -1284,6 +1301,10 @@ auto register_mcp_tests()
             auto options_status = ""s;
             auto options_headers = ""s;
             auto cors_init_headers = ""s;
+            auto older_init_status = ""s;
+            auto older_init_headers = ""s;
+            auto older_init_body = ""s;
+            auto older_list_status = ""s;
 
             auto exchange = [&](std::string_view request) -> std::string
             {
@@ -1415,6 +1436,25 @@ auto register_mcp_tests()
                         + "\r\nOrigin: http://127.0.0.1:3000\r\nContent-Type: application/json\r\nContent-Length: "
                         + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
                     cors_init_headers = header_block(cors_raw);
+
+                    const auto older_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})"s;
+                    const auto older_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Length: "
+                        + std::to_string(older_payload.size()) + "\r\nConnection: close\r\n\r\n" + older_payload);
+                    older_init_status = status_line(older_raw);
+                    older_init_headers = header_block(older_raw);
+                    older_init_body = body_of(older_raw);
+                    const auto older_session = session_from(older_init_headers);
+                    if(not older_session.empty())
+                    {
+                        const auto older_list = exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + older_session
+                            + "\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Length: "
+                            + std::to_string(list_payload.size()) + "\r\nConnection: close\r\n\r\n" + list_payload);
+                        older_list_status = status_line(older_list);
+                    }
                 }
                 catch(...)
                 {
@@ -1449,6 +1489,10 @@ auto register_mcp_tests()
             check_contains(options_headers, "MCP-Session-Id");
             check_contains(cors_init_headers, "access-control-allow-origin: http://127.0.0.1:3000");
             check_contains(cors_init_headers, "MCP-Session-Id");
+            check_contains(older_init_status, "200");
+            check_contains(older_init_body, R"("protocolVersion":"2025-11-25")");
+            require_true(not session_from(older_init_headers).empty());
+            check_contains(older_list_status, "400");
         };
     };
 

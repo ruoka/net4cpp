@@ -400,7 +400,7 @@ ws.close();
 `http::server`. `attach` registers both. Keep the `mcp` object alive for the
 lifetime of `listen`.
 
-Streamable HTTP, protocol versions `2025-06-18` and `2025-11-25`. A client that asks for `2025-03-26` is offered `2025-11-25`, because this server answers one JSON-RPC object and does not accept a batch:
+Streamable HTTP, protocol versions `2025-06-18` and `2025-11-25`. A client that asks for `2025-03-26`, in `initialize` or in `MCP-Protocol-Version` on that call, is offered `2025-11-25`, because this server answers one JSON-RPC object and does not accept a batch. A later call that still names an unsupported `MCP-Protocol-Version` is `400`:
 
 1. `POST /mcp` with `initialize` → `200` JSON `InitializeResult` and an `MCP-Session-Id` header
 2. Later `POST /mcp` calls send that `MCP-Session-Id`. A missing header is `400`. An unknown or deleted session is `404`.
@@ -409,7 +409,7 @@ Streamable HTTP, protocol versions `2025-06-18` and `2025-11-25`. A client that 
 5. `GET /mcp` is `405`: this server answers each request on the POST.
 6. A session idle for 30 minutes is dropped. At most 1024 sessions stay live. `OPTIONS /mcp` checks Host and Origin and does not require `Authorization`.
 
-The legacy HTTP+SSE transport (compatible with `mcp.server.sse.SseServerTransport`) stays:
+The legacy HTTP+SSE transport (compatible with `mcp.server.sse.SseServerTransport`) stays. An SSE `initialize` that names a version this server does not speak is answered with the configured version, `2024-11-05` unless the server sets another:
 
 1. `GET /sse` → `event: endpoint` with `/messages/?session_id=<uuid4 hex>`
 2. `POST` JSON-RPC to that URI → `202 Accepted`

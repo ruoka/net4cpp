@@ -552,11 +552,15 @@ struct server_info
 };
 
 // JSON-RPC dispatch (unit-testable). Returns nullopt for notifications / no reply.
+// An initialize whose protocolVersion is not one this server speaks is answered
+// with unsupported_fallback. Empty keeps the configured version, which the
+// legacy SSE transport uses. Streamable HTTP passes the latest version.
 inline std::optional<std::string> handle_json_rpc(
     std::string_view message,
     const server_info& info,
     const list_tools_fn& list_tools,
-    const call_tool_fn& call_tool)
+    const call_tool_fn& call_tool,
+    std::string_view unsupported_fallback = {})
 {
     using detail::json_id_field;
     using detail::json_object_field;
@@ -602,8 +606,8 @@ inline std::optional<std::string> handle_json_rpc(
             {
                 if(supported_protocol_version(*requested) or *requested == info.protocol_version)
                     version = std::string{*requested};
-                else
-                    version = std::string{latest_protocol_version};
+                else if(not unsupported_fallback.empty())
+                    version = std::string{unsupported_fallback};
             }
         }
         auto result = R"({"protocolVersion":)"s + json_quote(version)
@@ -1233,12 +1237,6 @@ private:
                 return make_error_response(status_bad_request, "Content-Type must be application/json"sv);
         }
 
-        if(const auto version = hdr.try_get("mcp-protocol-version"sv))
-        {
-            if(not supported_protocol_version(*version) and *version != m_info.protocol_version)
-                return make_error_response(status_bad_request, "Unsupported MCP-Protocol-Version"sv);
-        }
-
         const auto message = detail::trim_ws(body);
         if(message.empty() or message.front() == '[')
             return make_error_response(status_bad_request, "JSON-RPC body must be one object"sv);
@@ -1246,9 +1244,21 @@ private:
         const auto method = detail::json_string_field(message, "method"sv);
         const auto session = hdr.try_get("mcp-session-id"sv);
 
+        // The version header belongs to requests after initialize. Initialize
+        // negotiates in the body, so a client that still names 2025-03-26 there
+        // is offered the latest version instead of a 400.
+        if(not (method and *method == "initialize"sv))
+        {
+            if(const auto version = hdr.try_get("mcp-protocol-version"sv))
+            {
+                if(not supported_protocol_version(*version) and *version != m_info.protocol_version)
+                    return make_error_response(status_bad_request, "Unsupported MCP-Protocol-Version"sv);
+            }
+        }
+
         if(method and *method == "initialize"sv)
         {
-            auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool);
+            auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool, latest_protocol_version);
             if(not reply)
                 return make_error_response(status_bad_request, "initialize requires a response"sv);
             // A JSON-RPC error is not an InitializeResult. Do not open a session
