@@ -1012,6 +1012,21 @@ public:
         return *this;
     }
 
+    // Abandoned Streamable HTTP sessions are dropped after this idle time.
+    // Zero keeps a session until DELETE.
+    server& streamable_session_idle(std::chrono::steady_clock::duration idle)
+    {
+        m_streamable_idle = idle;
+        return *this;
+    }
+
+    // Cap on live Streamable HTTP sessions. A further initialize is 503.
+    server& streamable_session_limit(std::size_t limit)
+    {
+        m_streamable_limit = limit;
+        return *this;
+    }
+
     // Register SSE + POST on `http`. `*this` must outlive listen/stop.
     void attach(http::server& http, std::string_view sse_path = "/sse")
     {
@@ -1023,7 +1038,7 @@ public:
                 m_allowed_origins = default_allowed_origins();
         }
 
-        auto gate = [this](request_view req, headers& hdr, body_view body) -> std::optional<response_with_headers>
+        auto origin_gate = [this](request_view, headers& hdr, body_view) -> std::optional<response_with_headers>
         {
             if(m_dns_rebinding_protection)
             {
@@ -1034,6 +1049,13 @@ public:
                 if(hdr.contains("origin"s) and not value_allowed(hdr["origin"s], m_allowed_origins))
                     return make_error_response(status_forbidden, "Invalid Origin header"sv);
             }
+            return std::nullopt;
+        };
+
+        auto gate = [this, origin_gate](request_view req, headers& hdr, body_view body) -> std::optional<response_with_headers>
+        {
+            if(auto denied = origin_gate(req, hdr, body))
+                return denied;
 
             if(m_authorize)
             {
@@ -1063,7 +1085,7 @@ public:
             gate,
             cors);
 
-        attach_streamable(http, gate, cors);
+        attach_streamable(http, gate, origin_gate, cors);
     }
 
     [[nodiscard]] sse_transport& transport() noexcept
@@ -1100,6 +1122,7 @@ private:
     void attach_streamable(
         http::server& http,
         const request_gate& gate,
+        const request_gate& origin_gate,
         const std::function<bool(std::string_view)>& cors)
     {
         const auto pattern = m_streamable_path + "(\\?.*)?"s;
@@ -1144,6 +1167,7 @@ private:
                 if(not visible_session_id(*sid))
                     return with_streamable_cors(make_error_response(status_bad_request, "MCP-Session-Id is invalid"sv), hdr, cors);
                 std::lock_guard lock{m_streamable_mutex};
+                drop_expired_sessions_locked();
                 if(m_streamable_sessions.erase(std::string{*sid}) == 0)
                     return with_streamable_cors(make_error_response(status_not_found, "Could not find session"sv), hdr, cors);
                 return with_streamable_cors(make_response(status_no_content, ""s), hdr, cors);
@@ -1151,11 +1175,12 @@ private:
 
         options.response(
             "text/plain"sv,
-            [gate, cors](request_view req, body_view body, headers& hdr)
+            [origin_gate, cors](request_view req, body_view body, headers& hdr)
             {
-                if(gate)
+                // Preflight carries Origin and Host, and no Authorization.
+                if(origin_gate)
                 {
-                    if(auto denied = gate(req, hdr, body))
+                    if(auto denied = origin_gate(req, hdr, body))
                         return with_streamable_cors(*denied, hdr, cors);
                 }
                 headers out;
@@ -1233,7 +1258,10 @@ private:
             const auto id = make_session_id();
             {
                 std::lock_guard lock{m_streamable_mutex};
-                m_streamable_sessions[id] = std::string{latest_protocol_version};
+                drop_expired_sessions_locked();
+                if(m_streamable_limit != 0 and m_streamable_sessions.size() >= m_streamable_limit)
+                    return make_error_response(status_service_unavailable, "Streamable HTTP session limit reached"sv);
+                m_streamable_sessions[id] = streamable_session{std::string{latest_protocol_version}, std::chrono::steady_clock::now()};
             }
             headers out;
             out.set(session_id_header, id);
@@ -1247,8 +1275,11 @@ private:
 
         {
             std::lock_guard lock{m_streamable_mutex};
-            if(not m_streamable_sessions.contains(std::string{*session}))
+            drop_expired_sessions_locked();
+            const auto it = m_streamable_sessions.find(std::string{*session});
+            if(it == m_streamable_sessions.end())
                 return make_error_response(status_not_found, "Could not find session"sv);
+            it->second.touched = std::chrono::steady_clock::now();
         }
 
         if(not method)
@@ -1275,9 +1306,31 @@ private:
     std::vector<std::string> m_allowed_origins;
     bool m_dns_rebinding_protection = true;
     request_gate m_authorize;
+    struct streamable_session
+    {
+        std::string protocol_version;
+        std::chrono::steady_clock::time_point touched;
+    };
+
+    void drop_expired_sessions_locked()
+    {
+        if(m_streamable_idle <= std::chrono::steady_clock::duration::zero())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        for(auto it = m_streamable_sessions.begin(); it != m_streamable_sessions.end();)
+        {
+            if(now - it->second.touched > m_streamable_idle)
+                it = m_streamable_sessions.erase(it);
+            else
+                ++it;
+        }
+    }
+
     std::string m_streamable_path = "/mcp"s;
     mutable std::mutex m_streamable_mutex;
-    std::flat_map<std::string, std::string> m_streamable_sessions;
+    std::flat_map<std::string, streamable_session> m_streamable_sessions;
+    std::chrono::steady_clock::duration m_streamable_idle = std::chrono::minutes{30};
+    std::size_t m_streamable_limit = 1024;
 };
 
 } // namespace http::mcp

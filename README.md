@@ -407,6 +407,7 @@ Streamable HTTP, protocol versions `2025-06-18` and `2025-11-25`. A client that 
 3. A notification or a JSON-RPC response is `202` with no body.
 4. `DELETE /mcp` with the session header ends the session.
 5. `GET /mcp` is `405`: this server answers each request on the POST.
+6. A session idle for 30 minutes is dropped. At most 1024 sessions stay live. `OPTIONS /mcp` checks Host and Origin and does not require `Authorization`.
 
 The legacy HTTP+SSE transport (compatible with `mcp.server.sse.SseServerTransport`) stays:
 

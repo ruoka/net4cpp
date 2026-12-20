@@ -1452,6 +1452,93 @@ auto register_mcp_tests()
         };
     };
 
+    test_case("MCP Streamable HTTP preflight skips authorize and sessions stay bounded, [net]") = []
+    {
+        if(not network_tests_enabled())
+            return;
+
+        section("OPTIONS needs no bearer; a second session over the cap is 503") = []
+        {
+            using namespace std::chrono_literals;
+
+            auto http = std::make_shared<http::server>();
+            auto mcp = std::make_shared<server>("/messages/");
+            mcp->info({.name = "demo"s, .version = "1.0.0"s})
+                .authorize([](::http::request_view, ::http::headers& hdr, ::http::body_view)
+                    -> std::optional<::http::response_with_headers>
+                {
+                    std::string_view authorization{};
+                    if(hdr.contains("authorization"s))
+                        authorization = hdr["authorization"s];
+                    if(authorization != "Bearer secret"sv)
+                        return ::http::make_error_response(::http::status_unauthorized, "Unauthorized"sv);
+                    return std::nullopt;
+                })
+                .streamable_session_limit(1);
+            mcp->attach(*http, "/sse");
+            http->timeout(std::chrono::seconds{1});
+
+            auto [server_thread, port] = listen_ephemeral(http);
+            const auto port_s = std::to_string(port);
+
+            auto options_status = ""s;
+            auto denied_status = ""s;
+            auto first_status = ""s;
+            auto second_status = ""s;
+
+            auto exchange = [&](std::string_view request) -> std::string
+            {
+                auto stream = net::connect("127.0.0.1", port_s);
+                stream << request << net::flush;
+                auto raw = ""s;
+                char ch{};
+                while(stream.get(ch))
+                    raw.push_back(ch);
+                const auto end = raw.find("\r\n");
+                return std::string{end == std::string::npos ? raw : std::string_view{raw}.substr(0, end)};
+            };
+
+            if(port != 0)
+            {
+                std::this_thread::sleep_for(200ms);
+                try
+                {
+                    options_status = exchange(
+                        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n");
+
+                    const auto init_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    denied_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    first_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    second_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                }
+                catch(...)
+                {
+                }
+
+                std::this_thread::sleep_for(200ms);
+                http->stop();
+            }
+
+            if(server_thread.joinable())
+                server_thread.join();
+
+            check_contains(options_status, "204");
+            check_contains(denied_status, "401");
+            check_contains(first_status, "200");
+            check_contains(second_status, "503");
+        };
+    };
+
     return true;
 }
 
