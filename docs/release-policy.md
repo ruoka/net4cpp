@@ -2,6 +2,8 @@
 
 ## Current status: v3.6.0
 
+Unreleased after v3.6.0: `http::mcp::server` also serves Streamable HTTP on `POST /mcp`. Initialize returns `MCP-Session-Id`, and later calls send that header. The legacy HTTP+SSE routes stay.
+
 **[`v3.6.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.6.0)** (17 December 2026)
 carries a W3C traceparent on slog and on HTTP. A request adopts a traceparent or
 starts one, and the client forwards the current trace. A missing header still serves
