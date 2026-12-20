@@ -1537,6 +1537,104 @@ auto register_mcp_tests()
             check_contains(first_status, "200");
             check_contains(second_status, "503");
         };
+
+        section("a call longer than the idle limit keeps the session") = []
+        {
+            using namespace std::chrono_literals;
+
+            auto http = std::make_shared<http::server>();
+            auto mcp = std::make_shared<server>("/messages/");
+            mcp->info({.name = "demo"s, .version = "1.0.0"s})
+                .list_tools([] {
+                    return std::vector<tool_spec>{{.name = "slow"s, .description = "wait"s}};
+                })
+                .call_tool([](std::string_view, std::string_view) {
+                    std::this_thread::sleep_for(150ms);
+                    return tool_result{.text = "ok"s};
+                })
+                .streamable_session_idle(40ms);
+            mcp->attach(*http, "/sse");
+            http->timeout(std::chrono::seconds{2});
+
+            auto [server_thread, port] = listen_ephemeral(http);
+            const auto port_s = std::to_string(port);
+            auto call_status = ""s;
+            auto later_status = ""s;
+
+            auto exchange = [&](std::string_view request) -> std::string
+            {
+                auto stream = net::connect("127.0.0.1", port_s);
+                stream << request << net::flush;
+                auto raw = ""s;
+                char ch{};
+                while(stream.get(ch))
+                    raw.push_back(ch);
+                return raw;
+            };
+            auto status_line = [](std::string_view raw)
+            {
+                const auto end = raw.find("\r\n");
+                return std::string{end == std::string_view::npos ? raw : raw.substr(0, end)};
+            };
+            auto session_from = [](std::string_view raw) -> std::string
+            {
+                auto lower = std::string{raw};
+                for(auto& ch : lower)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const auto key = "mcp-session-id:"sv;
+                const auto at = lower.find(key);
+                if(at == std::string::npos)
+                    return {};
+                auto rest = raw.substr(at + key.size());
+                const auto line_end = rest.find("\r\n");
+                if(line_end != std::string_view::npos)
+                    rest = rest.substr(0, line_end);
+                while(not rest.empty() and (rest.front() == ' ' or rest.front() == '\t'))
+                    rest.remove_prefix(1);
+                return std::string{rest};
+            };
+
+            if(port != 0)
+            {
+                std::this_thread::sleep_for(200ms);
+                try
+                {
+                    const auto init_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto init_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    const auto sid = session_from(init_raw);
+                    const auto call_payload = R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}})"s;
+                    if(not sid.empty())
+                    {
+                        call_status = status_line(exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + sid
+                            + "\r\nContent-Length: " + std::to_string(call_payload.size())
+                            + "\r\nConnection: close\r\n\r\n" + call_payload));
+                        const auto list_payload = R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})"s;
+                        later_status = status_line(exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + sid
+                            + "\r\nContent-Length: " + std::to_string(list_payload.size())
+                            + "\r\nConnection: close\r\n\r\n" + list_payload));
+                    }
+                }
+                catch(...)
+                {
+                }
+
+                std::this_thread::sleep_for(200ms);
+                http->stop();
+            }
+
+            if(server_thread.joinable())
+                server_thread.join();
+
+            check_contains(call_status, "200");
+            check_contains(later_status, "200");
+        };
     };
 
     return true;

@@ -1279,8 +1279,13 @@ private:
             const auto it = m_streamable_sessions.find(std::string{*session});
             if(it == m_streamable_sessions.end())
                 return make_error_response(status_not_found, "Could not find session"sv);
+            it->second.active += 1;
             it->second.touched = std::chrono::steady_clock::now();
         }
+
+        // A call longer than the idle limit must not look abandoned. Refresh
+        // the session when the call ends, including when the handler throws.
+        streamable_use use{this, std::string{*session}};
 
         if(not method)
         {
@@ -1310,7 +1315,29 @@ private:
     {
         std::string protocol_version;
         std::chrono::steady_clock::time_point touched;
+        std::size_t active = 0;
     };
+
+    struct streamable_use
+    {
+        server* owner;
+        std::string id;
+        ~streamable_use()
+        {
+            owner->finish_streamable_session(id);
+        }
+    };
+
+    void finish_streamable_session(const std::string& id)
+    {
+        std::lock_guard lock{m_streamable_mutex};
+        const auto it = m_streamable_sessions.find(id);
+        if(it == m_streamable_sessions.end())
+            return;
+        if(it->second.active > 0)
+            it->second.active -= 1;
+        it->second.touched = std::chrono::steady_clock::now();
+    }
 
     void drop_expired_sessions_locked()
     {
@@ -1319,7 +1346,7 @@ private:
         const auto now = std::chrono::steady_clock::now();
         for(auto it = m_streamable_sessions.begin(); it != m_streamable_sessions.end();)
         {
-            if(now - it->second.touched > m_streamable_idle)
+            if(it->second.active == 0 and now - it->second.touched > m_streamable_idle)
                 it = m_streamable_sessions.erase(it);
             else
                 ++it;
