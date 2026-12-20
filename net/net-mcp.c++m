@@ -22,8 +22,10 @@ inline constexpr auto protocol_version_header = "MCP-Protocol-Version"sv;
 
 inline bool supported_protocol_version(std::string_view version) noexcept
 {
+    // 2025-03-26 required JSON-RPC batches. This server answers one object,
+    // which 2025-06-18 and 2025-11-25 require. A client that asks for
+    // 2025-03-26 is offered the latest version instead.
     return version == "2024-11-05"sv
-        or version == "2025-03-26"sv
         or version == "2025-06-18"sv
         or version == "2025-11-25"sv;
 }
@@ -1105,52 +1107,85 @@ private:
         auto& post = http.post(pattern);
         auto& get = http.get(pattern);
         auto& destroy = http.destroy(pattern);
-        if(cors)
-        {
-            post.cors(cors);
-            get.cors(cors);
-            destroy.cors(cors);
-        }
+        auto& options = http.options(pattern);
 
         post.response(
             "application/json"sv,
-            [this, gate](request_view req, body_view body, headers& hdr)
+            [this, gate, cors](request_view req, body_view body, headers& hdr)
             {
-                return handle_streamable_post(req, body, hdr, gate);
+                return with_streamable_cors(handle_streamable_post(req, body, hdr, gate), hdr, cors);
             });
 
         get.response(
             "text/plain"sv,
-            [gate](request_view req, body_view body, headers& hdr)
+            [gate, cors](request_view req, body_view body, headers& hdr)
             {
                 if(gate)
                 {
                     if(auto denied = gate(req, hdr, body))
-                        return *denied;
+                        return with_streamable_cors(*denied, hdr, cors);
                 }
                 // OPS answers each request on the POST. A GET stream is optional.
-                return make_response(status_method_not_allowed, "GET stream is not offered"s);
+                return with_streamable_cors(make_response(status_method_not_allowed, "GET stream is not offered"s), hdr, cors);
             });
 
         destroy.response(
             "text/plain"sv,
-            [this, gate](request_view req, body_view body, headers& hdr)
+            [this, gate, cors](request_view req, body_view body, headers& hdr)
             {
                 if(gate)
                 {
                     if(auto denied = gate(req, hdr, body))
-                        return *denied;
+                        return with_streamable_cors(*denied, hdr, cors);
                 }
                 const auto sid = hdr.try_get("mcp-session-id"sv);
                 if(not sid or sid->empty())
-                    return make_error_response(status_bad_request, "MCP-Session-Id is required"sv);
+                    return with_streamable_cors(make_error_response(status_bad_request, "MCP-Session-Id is required"sv), hdr, cors);
                 if(not visible_session_id(*sid))
-                    return make_error_response(status_bad_request, "MCP-Session-Id is invalid"sv);
+                    return with_streamable_cors(make_error_response(status_bad_request, "MCP-Session-Id is invalid"sv), hdr, cors);
                 std::lock_guard lock{m_streamable_mutex};
                 if(m_streamable_sessions.erase(std::string{*sid}) == 0)
-                    return make_error_response(status_not_found, "Could not find session"sv);
-                return make_response(status_no_content, ""s);
+                    return with_streamable_cors(make_error_response(status_not_found, "Could not find session"sv), hdr, cors);
+                return with_streamable_cors(make_response(status_no_content, ""s), hdr, cors);
             });
+
+        options.response(
+            "text/plain"sv,
+            [gate, cors](request_view req, body_view body, headers& hdr)
+            {
+                if(gate)
+                {
+                    if(auto denied = gate(req, hdr, body))
+                        return with_streamable_cors(*denied, hdr, cors);
+                }
+                headers out;
+                if(cors and hdr.contains("origin"s) and cors(hdr["origin"s]))
+                {
+                    out.set("Access-Control-Allow-Origin"sv, hdr["origin"s]);
+                    out.set("Vary"sv, "Origin"sv);
+                    out.set("Access-Control-Allow-Credentials"sv, "true"sv);
+                    out.set("Access-Control-Allow-Methods"sv, "GET, POST, DELETE, OPTIONS"sv);
+                    out.set("Access-Control-Allow-Headers"sv, "Accept, Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id"sv);
+                    out.set("Access-Control-Expose-Headers"sv, session_id_header);
+                }
+                return make_response(status_no_content, ""s, std::move(out));
+            });
+    }
+
+    static response_with_headers with_streamable_cors(
+        response_with_headers response,
+        headers& req,
+        const std::function<bool(std::string_view)>& cors)
+    {
+        if(not cors or not req.contains("origin"s) or not cors(req["origin"s]))
+            return response;
+        auto [status, content, custom] = std::move(response);
+        auto out = custom.value_or(headers{});
+        out.set("Access-Control-Allow-Origin"sv, req["origin"s]);
+        out.set("Vary"sv, "Origin"sv);
+        out.set("Access-Control-Allow-Credentials"sv, "true"sv);
+        out.set("Access-Control-Expose-Headers"sv, session_id_header);
+        return make_response(status, std::move(content), std::move(out));
     }
 
     [[nodiscard]] response_with_headers handle_streamable_post(
@@ -1188,14 +1223,18 @@ private:
 
         if(method and *method == "initialize"sv)
         {
+            auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool);
+            if(not reply)
+                return make_error_response(status_bad_request, "initialize requires a response"sv);
+            // A JSON-RPC error is not an InitializeResult. Do not open a session
+            // the client cannot use, and do not leave one it never received.
+            if(detail::find_key(*reply, "error"sv) or not detail::find_key(*reply, "result"sv))
+                return make_response(status_ok, std::move(*reply));
             const auto id = make_session_id();
             {
                 std::lock_guard lock{m_streamable_mutex};
                 m_streamable_sessions[id] = std::string{latest_protocol_version};
             }
-            auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool);
-            if(not reply)
-                return make_error_response(status_bad_request, "initialize requires a response"sv);
             headers out;
             out.set(session_id_header, id);
             return make_response(status_ok, std::move(*reply), std::move(out));

@@ -1276,6 +1276,14 @@ auto register_mcp_tests()
             auto deleted_status = ""s;
             auto after_delete_status = ""s;
             auto get_status = ""s;
+            auto bad_init_status = ""s;
+            auto bad_init_headers = ""s;
+            auto bad_init_body = ""s;
+            auto no_id_status = ""s;
+            auto no_id_headers = ""s;
+            auto options_status = ""s;
+            auto options_headers = ""s;
+            auto cors_init_headers = ""s;
 
             auto exchange = [&](std::string_view request) -> std::string
             {
@@ -1378,6 +1386,35 @@ auto register_mcp_tests()
                         "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
                         + "\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n");
                     get_status = status_line(get_raw);
+
+                    const auto bad_payload = R"({"jsonrpc":"2.0","id":true,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto bad_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(bad_payload.size()) + "\r\nConnection: close\r\n\r\n" + bad_payload);
+                    bad_init_status = status_line(bad_raw);
+                    bad_init_headers = header_block(bad_raw);
+                    bad_init_body = body_of(bad_raw);
+
+                    const auto no_id_payload = R"({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto no_id_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(no_id_payload.size()) + "\r\nConnection: close\r\n\r\n" + no_id_payload);
+                    no_id_status = status_line(no_id_raw);
+                    no_id_headers = header_block(no_id_raw);
+
+                    const auto options_raw = exchange(
+                        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n");
+                    options_status = status_line(options_raw);
+                    options_headers = header_block(options_raw);
+
+                    const auto cors_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    cors_init_headers = header_block(cors_raw);
                 }
                 catch(...)
                 {
@@ -1402,6 +1439,16 @@ auto register_mcp_tests()
             check_contains(deleted_status, "204");
             check_contains(after_delete_status, "404");
             check_contains(get_status, "405");
+            check_contains(bad_init_status, "200");
+            check_contains(bad_init_body, "Invalid Request");
+            check_true(session_from(bad_init_headers).empty());
+            check_contains(no_id_status, "400");
+            check_true(session_from(no_id_headers).empty());
+            check_contains(options_status, "204");
+            check_contains(options_headers, "access-control-allow-origin: http://127.0.0.1:3000");
+            check_contains(options_headers, "MCP-Session-Id");
+            check_contains(cors_init_headers, "access-control-allow-origin: http://127.0.0.1:3000");
+            check_contains(cors_init_headers, "MCP-Session-Id");
         };
     };
 

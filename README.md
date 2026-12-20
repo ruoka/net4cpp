@@ -400,7 +400,7 @@ ws.close();
 `http::server`. `attach` registers both. Keep the `mcp` object alive for the
 lifetime of `listen`.
 
-Streamable HTTP, protocol versions `2025-03-26`, `2025-06-18` and `2025-11-25`:
+Streamable HTTP, protocol versions `2025-06-18` and `2025-11-25`. A client that asks for `2025-03-26` is offered `2025-11-25`, because this server answers one JSON-RPC object and does not accept a batch:
 
 1. `POST /mcp` with `initialize` → `200` JSON `InitializeResult` and an `MCP-Session-Id` header
 2. Later `POST /mcp` calls send that `MCP-Session-Id`. A missing header is `400`. An unknown or deleted session is `404`.
