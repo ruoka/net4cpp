@@ -600,6 +600,31 @@ auto register_mcp_tests()
             check_contains(*init, R"("name":"test")");
             check_contains(*init, R"("capabilities":{"tools":{}})");
 
+            const auto modern = handle_json_rpc(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})",
+                info,
+                list,
+                call);
+            require_true(modern.has_value());
+            check_contains(*modern, R"("protocolVersion":"2025-11-25")");
+
+            const auto legacy = handle_json_rpc(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})",
+                info,
+                list,
+                call);
+            require_true(legacy.has_value());
+            check_contains(*legacy, R"("protocolVersion":"2024-11-05")");
+
+            const auto streamable = handle_json_rpc(
+                R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})",
+                info,
+                list,
+                call,
+                latest_protocol_version);
+            require_true(streamable.has_value());
+            check_contains(*streamable, R"("protocolVersion":"2025-11-25")");
+
             check_false(handle_json_rpc(
                 R"({"jsonrpc":"2.0","method":"notifications/initialized"})",
                 info,
@@ -1230,6 +1255,429 @@ auto register_mcp_tests()
             check_contains(denied_status, "401");
             check_contains(allowed_status, "200");
             check_true(saw_endpoint);
+        };
+    };
+
+    test_case("MCP Streamable HTTP initialize returns MCP-Session-Id, [net]") = []
+    {
+        if(not network_tests_enabled())
+            return;
+
+        section("initialize issues a session; later calls require it") = []
+        {
+            using namespace std::chrono_literals;
+
+            auto http = std::make_shared<http::server>();
+            auto mcp = std::make_shared<server>("/messages/");
+            mcp->info({.name = "demo"s, .version = "1.0.0"s})
+                .list_tools([] {
+                    return std::vector<tool_spec>{{.name = "health"s, .description = "ok"s}};
+                })
+                .call_tool([](std::string_view, std::string_view) {
+                    return tool_result{.text = "ok"s};
+                });
+            mcp->attach(*http, "/sse");
+            http->timeout(std::chrono::seconds{1});
+
+            auto [server_thread, port] = listen_ephemeral(http);
+            const auto port_s = std::to_string(port);
+
+            auto init_status = ""s;
+            auto init_headers = ""s;
+            auto init_body = ""s;
+            auto session_id = ""s;
+            auto list_status = ""s;
+            auto list_body = ""s;
+            auto missing_status = ""s;
+            auto unknown_status = ""s;
+            auto deleted_status = ""s;
+            auto after_delete_status = ""s;
+            auto get_status = ""s;
+            auto bad_init_status = ""s;
+            auto bad_init_headers = ""s;
+            auto bad_init_body = ""s;
+            auto no_id_status = ""s;
+            auto no_id_headers = ""s;
+            auto options_status = ""s;
+            auto options_headers = ""s;
+            auto cors_init_headers = ""s;
+            auto older_init_status = ""s;
+            auto older_init_headers = ""s;
+            auto older_init_body = ""s;
+            auto older_list_status = ""s;
+
+            auto exchange = [&](std::string_view request) -> std::string
+            {
+                auto stream = net::connect("127.0.0.1", port_s);
+                stream << request << net::flush;
+                auto raw = ""s;
+                char ch{};
+                while(stream.get(ch))
+                    raw.push_back(ch);
+                return raw;
+            };
+            auto status_line = [](std::string_view raw)
+            {
+                const auto end = raw.find("\r\n");
+                return std::string{end == std::string_view::npos ? raw : raw.substr(0, end)};
+            };
+            auto header_block = [](std::string_view raw)
+            {
+                const auto end = raw.find("\r\n\r\n");
+                return std::string{end == std::string_view::npos ? raw : raw.substr(0, end)};
+            };
+            auto body_of = [](std::string_view raw)
+            {
+                const auto end = raw.find("\r\n\r\n");
+                return std::string{end == std::string_view::npos ? ""sv : raw.substr(end + 4)};
+            };
+            auto session_from = [](std::string_view headers) -> std::string
+            {
+                auto lower = std::string{headers};
+                for(auto& ch : lower)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const auto key = "mcp-session-id:"sv;
+                const auto at = lower.find(key);
+                if(at == std::string::npos)
+                    return {};
+                auto rest = std::string_view{headers}.substr(at + key.size());
+                const auto line_end = rest.find("\r\n");
+                if(line_end != std::string_view::npos)
+                    rest = rest.substr(0, line_end);
+                while(not rest.empty() and (rest.front() == ' ' or rest.front() == '\t'))
+                    rest.remove_prefix(1);
+                return std::string{rest};
+            };
+
+            if(port != 0)
+            {
+                std::this_thread::sleep_for(200ms);
+                try
+                {
+                    const auto init_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})"s;
+                    const auto init_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    init_status = status_line(init_raw);
+                    init_headers = header_block(init_raw);
+                    init_body = body_of(init_raw);
+                    session_id = session_from(init_headers);
+
+                    const auto list_payload = R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})"s;
+                    if(not session_id.empty())
+                    {
+                        const auto list_raw = exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + session_id
+                            + "\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Length: "
+                            + std::to_string(list_payload.size()) + "\r\nConnection: close\r\n\r\n" + list_payload);
+                        list_status = status_line(list_raw);
+                        list_body = body_of(list_raw);
+                    }
+
+                    const auto missing_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(list_payload.size()) + "\r\nConnection: close\r\n\r\n" + list_payload);
+                    missing_status = status_line(missing_raw);
+
+                    const auto unknown_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nMCP-Session-Id: deadbeef\r\nContent-Length: "
+                        + std::to_string(list_payload.size()) + "\r\nConnection: close\r\n\r\n" + list_payload);
+                    unknown_status = status_line(unknown_raw);
+
+                    if(not session_id.empty())
+                    {
+                        const auto deleted_raw = exchange(
+                            "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nMCP-Session-Id: " + session_id + "\r\nConnection: close\r\n\r\n");
+                        deleted_status = status_line(deleted_raw);
+
+                        const auto after_raw = exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + session_id
+                            + "\r\nContent-Length: " + std::to_string(list_payload.size())
+                            + "\r\nConnection: close\r\n\r\n" + list_payload);
+                        after_delete_status = status_line(after_raw);
+                    }
+
+                    const auto get_raw = exchange(
+                        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n");
+                    get_status = status_line(get_raw);
+
+                    const auto bad_payload = R"({"jsonrpc":"2.0","id":true,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto bad_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(bad_payload.size()) + "\r\nConnection: close\r\n\r\n" + bad_payload);
+                    bad_init_status = status_line(bad_raw);
+                    bad_init_headers = header_block(bad_raw);
+                    bad_init_body = body_of(bad_raw);
+
+                    const auto no_id_payload = R"({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto no_id_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(no_id_payload.size()) + "\r\nConnection: close\r\n\r\n" + no_id_payload);
+                    no_id_status = status_line(no_id_raw);
+                    no_id_headers = header_block(no_id_raw);
+
+                    const auto options_raw = exchange(
+                        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n");
+                    options_status = status_line(options_raw);
+                    options_headers = header_block(options_raw);
+
+                    const auto cors_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    cors_init_headers = header_block(cors_raw);
+
+                    const auto older_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})"s;
+                    const auto older_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Length: "
+                        + std::to_string(older_payload.size()) + "\r\nConnection: close\r\n\r\n" + older_payload);
+                    older_init_status = status_line(older_raw);
+                    older_init_headers = header_block(older_raw);
+                    older_init_body = body_of(older_raw);
+                    const auto older_session = session_from(older_init_headers);
+                    if(not older_session.empty())
+                    {
+                        const auto older_list = exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + older_session
+                            + "\r\nMCP-Protocol-Version: 2025-03-26\r\nContent-Length: "
+                            + std::to_string(list_payload.size()) + "\r\nConnection: close\r\n\r\n" + list_payload);
+                        older_list_status = status_line(older_list);
+                    }
+                }
+                catch(...)
+                {
+                }
+
+                std::this_thread::sleep_for(200ms);
+                http->stop();
+            }
+
+            if(server_thread.joinable())
+                server_thread.join();
+
+            check_contains(init_status, "200");
+            check_contains(init_body, R"("protocolVersion":"2025-11-25")");
+            check_contains(init_body, R"("name":"demo")");
+            require_true(not session_id.empty());
+            check_true(visible_session_id(session_id));
+            check_contains(list_status, "200");
+            check_contains(list_body, R"("name":"health")");
+            check_contains(missing_status, "400");
+            check_contains(unknown_status, "404");
+            check_contains(deleted_status, "204");
+            check_contains(after_delete_status, "404");
+            check_contains(get_status, "405");
+            check_contains(bad_init_status, "200");
+            check_contains(bad_init_body, "Invalid Request");
+            check_true(session_from(bad_init_headers).empty());
+            check_contains(no_id_status, "400");
+            check_true(session_from(no_id_headers).empty());
+            check_contains(options_status, "204");
+            check_contains(options_headers, "access-control-allow-origin: http://127.0.0.1:3000");
+            check_contains(options_headers, "MCP-Session-Id");
+            check_contains(cors_init_headers, "access-control-allow-origin: http://127.0.0.1:3000");
+            check_contains(cors_init_headers, "MCP-Session-Id");
+            check_contains(older_init_status, "200");
+            check_contains(older_init_body, R"("protocolVersion":"2025-11-25")");
+            require_true(not session_from(older_init_headers).empty());
+            check_contains(older_list_status, "400");
+        };
+    };
+
+    test_case("MCP Streamable HTTP preflight skips authorize and sessions stay bounded, [net]") = []
+    {
+        if(not network_tests_enabled())
+            return;
+
+        section("OPTIONS needs no bearer; a second session over the cap is 503") = []
+        {
+            using namespace std::chrono_literals;
+
+            auto http = std::make_shared<http::server>();
+            auto mcp = std::make_shared<server>("/messages/");
+            mcp->info({.name = "demo"s, .version = "1.0.0"s})
+                .authorize([](::http::request_view, ::http::headers& hdr, ::http::body_view)
+                    -> std::optional<::http::response_with_headers>
+                {
+                    std::string_view authorization{};
+                    if(hdr.contains("authorization"s))
+                        authorization = hdr["authorization"s];
+                    if(authorization != "Bearer secret"sv)
+                        return ::http::make_error_response(::http::status_unauthorized, "Unauthorized"sv);
+                    return std::nullopt;
+                })
+                .streamable_session_limit(1);
+            mcp->attach(*http, "/sse");
+            http->timeout(std::chrono::seconds{1});
+
+            auto [server_thread, port] = listen_ephemeral(http);
+            const auto port_s = std::to_string(port);
+
+            auto options_status = ""s;
+            auto denied_status = ""s;
+            auto first_status = ""s;
+            auto second_status = ""s;
+
+            auto exchange = [&](std::string_view request) -> std::string
+            {
+                auto stream = net::connect("127.0.0.1", port_s);
+                stream << request << net::flush;
+                auto raw = ""s;
+                char ch{};
+                while(stream.get(ch))
+                    raw.push_back(ch);
+                const auto end = raw.find("\r\n");
+                return std::string{end == std::string::npos ? raw : std::string_view{raw}.substr(0, end)};
+            };
+
+            if(port != 0)
+            {
+                std::this_thread::sleep_for(200ms);
+                try
+                {
+                    options_status = exchange(
+                        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nOrigin: http://127.0.0.1:3000\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n");
+
+                    const auto init_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    denied_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    first_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    second_status = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nAuthorization: Bearer secret\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                }
+                catch(...)
+                {
+                }
+
+                std::this_thread::sleep_for(200ms);
+                http->stop();
+            }
+
+            if(server_thread.joinable())
+                server_thread.join();
+
+            check_contains(options_status, "204");
+            check_contains(denied_status, "401");
+            check_contains(first_status, "200");
+            check_contains(second_status, "503");
+        };
+
+        section("a call longer than the idle limit keeps the session") = []
+        {
+            using namespace std::chrono_literals;
+
+            auto http = std::make_shared<http::server>();
+            auto mcp = std::make_shared<server>("/messages/");
+            mcp->info({.name = "demo"s, .version = "1.0.0"s})
+                .list_tools([] {
+                    return std::vector<tool_spec>{{.name = "slow"s, .description = "wait"s}};
+                })
+                .call_tool([](std::string_view, std::string_view) {
+                    std::this_thread::sleep_for(150ms);
+                    return tool_result{.text = "ok"s};
+                })
+                .streamable_session_idle(40ms);
+            mcp->attach(*http, "/sse");
+            http->timeout(std::chrono::seconds{2});
+
+            auto [server_thread, port] = listen_ephemeral(http);
+            const auto port_s = std::to_string(port);
+            auto call_status = ""s;
+            auto later_status = ""s;
+
+            auto exchange = [&](std::string_view request) -> std::string
+            {
+                auto stream = net::connect("127.0.0.1", port_s);
+                stream << request << net::flush;
+                auto raw = ""s;
+                char ch{};
+                while(stream.get(ch))
+                    raw.push_back(ch);
+                return raw;
+            };
+            auto status_line = [](std::string_view raw)
+            {
+                const auto end = raw.find("\r\n");
+                return std::string{end == std::string_view::npos ? raw : raw.substr(0, end)};
+            };
+            auto session_from = [](std::string_view raw) -> std::string
+            {
+                auto lower = std::string{raw};
+                for(auto& ch : lower)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const auto key = "mcp-session-id:"sv;
+                const auto at = lower.find(key);
+                if(at == std::string::npos)
+                    return {};
+                auto rest = raw.substr(at + key.size());
+                const auto line_end = rest.find("\r\n");
+                if(line_end != std::string_view::npos)
+                    rest = rest.substr(0, line_end);
+                while(not rest.empty() and (rest.front() == ' ' or rest.front() == '\t'))
+                    rest.remove_prefix(1);
+                return std::string{rest};
+            };
+
+            if(port != 0)
+            {
+                std::this_thread::sleep_for(200ms);
+                try
+                {
+                    const auto init_payload = R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})"s;
+                    const auto init_raw = exchange(
+                        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                        + "\r\nContent-Type: application/json\r\nContent-Length: "
+                        + std::to_string(init_payload.size()) + "\r\nConnection: close\r\n\r\n" + init_payload);
+                    const auto sid = session_from(init_raw);
+                    const auto call_payload = R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}})"s;
+                    if(not sid.empty())
+                    {
+                        call_status = status_line(exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + sid
+                            + "\r\nContent-Length: " + std::to_string(call_payload.size())
+                            + "\r\nConnection: close\r\n\r\n" + call_payload));
+                        const auto list_payload = R"({"jsonrpc":"2.0","id":3,"method":"tools/list"})"s;
+                        later_status = status_line(exchange(
+                            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:"s + port_s
+                            + "\r\nContent-Type: application/json\r\nMCP-Session-Id: " + sid
+                            + "\r\nContent-Length: " + std::to_string(list_payload.size())
+                            + "\r\nConnection: close\r\n\r\n" + list_payload));
+                    }
+                }
+                catch(...)
+                {
+                }
+
+                std::this_thread::sleep_for(200ms);
+                http->stop();
+            }
+
+            if(server_thread.joinable())
+                server_thread.join();
+
+            check_contains(call_status, "200");
+            check_contains(later_status, "200");
         };
     };
 

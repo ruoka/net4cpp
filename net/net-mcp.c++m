@@ -16,6 +16,30 @@ using namespace std::string_literals;
 using namespace std::string_view_literals;
 
 inline constexpr auto default_protocol_version = "2024-11-05"sv;
+inline constexpr auto latest_protocol_version = "2025-11-25"sv;
+inline constexpr auto session_id_header = "MCP-Session-Id"sv;
+inline constexpr auto protocol_version_header = "MCP-Protocol-Version"sv;
+
+inline bool supported_protocol_version(std::string_view version) noexcept
+{
+    // 2025-03-26 required JSON-RPC batches. This server answers one object,
+    // which 2025-06-18 and 2025-11-25 require. A client that asks for
+    // 2025-03-26 is offered the latest version instead.
+    return version == "2024-11-05"sv
+        or version == "2025-06-18"sv
+        or version == "2025-11-25"sv;
+}
+
+// Session ids are visible ASCII, as Streamable HTTP requires.
+inline bool visible_session_id(std::string_view id) noexcept
+{
+    if(id.empty())
+        return false;
+    return std::ranges::all_of(id, [](unsigned char ch)
+    {
+        return ch >= 0x21 and ch <= 0x7E;
+    });
+}
 
 // Extract `key` from a request-target query string (`path?a=1&b=2`).
 inline std::optional<std::string> query_param(std::string_view request_target, std::string_view key)
@@ -528,11 +552,15 @@ struct server_info
 };
 
 // JSON-RPC dispatch (unit-testable). Returns nullopt for notifications / no reply.
+// An initialize whose protocolVersion is not one this server speaks is answered
+// with unsupported_fallback. Empty keeps the configured version, which the
+// legacy SSE transport uses. Streamable HTTP passes the latest version.
 inline std::optional<std::string> handle_json_rpc(
     std::string_view message,
     const server_info& info,
     const list_tools_fn& list_tools,
-    const call_tool_fn& call_tool)
+    const call_tool_fn& call_tool,
+    std::string_view unsupported_fallback = {})
 {
     using detail::json_id_field;
     using detail::json_object_field;
@@ -571,7 +599,18 @@ inline std::optional<std::string> handle_json_rpc(
 
     if(*method == "initialize"sv)
     {
-        auto result = R"({"protocolVersion":)"s + json_quote(info.protocol_version)
+        auto version = info.protocol_version;
+        if(const auto params = json_object_field(message, "params"sv))
+        {
+            if(const auto requested = json_string_field(*params, "protocolVersion"sv))
+            {
+                if(supported_protocol_version(*requested) or *requested == info.protocol_version)
+                    version = std::string{*requested};
+                else if(not unsupported_fallback.empty())
+                    version = std::string{unsupported_fallback};
+            }
+        }
+        auto result = R"({"protocolVersion":)"s + json_quote(version)
             + R"(,"capabilities":{"tools":{}},"serverInfo":{"name":)"s
             + json_quote(info.name) + R"(,"version":)"s + json_quote(info.version) + "}}"s;
         return result_msg(result);
@@ -977,6 +1016,21 @@ public:
         return *this;
     }
 
+    // Abandoned Streamable HTTP sessions are dropped after this idle time.
+    // Zero keeps a session until DELETE.
+    server& streamable_session_idle(std::chrono::steady_clock::duration idle)
+    {
+        m_streamable_idle = idle;
+        return *this;
+    }
+
+    // Cap on live Streamable HTTP sessions. A further initialize is 503.
+    server& streamable_session_limit(std::size_t limit)
+    {
+        m_streamable_limit = limit;
+        return *this;
+    }
+
     // Register SSE + POST on `http`. `*this` must outlive listen/stop.
     void attach(http::server& http, std::string_view sse_path = "/sse")
     {
@@ -988,7 +1042,7 @@ public:
                 m_allowed_origins = default_allowed_origins();
         }
 
-        auto gate = [this](request_view req, headers& hdr, body_view body) -> std::optional<response_with_headers>
+        auto origin_gate = [this](request_view, headers& hdr, body_view) -> std::optional<response_with_headers>
         {
             if(m_dns_rebinding_protection)
             {
@@ -999,6 +1053,13 @@ public:
                 if(hdr.contains("origin"s) and not value_allowed(hdr["origin"s], m_allowed_origins))
                     return make_error_response(status_forbidden, "Invalid Origin header"sv);
             }
+            return std::nullopt;
+        };
+
+        auto gate = [this, origin_gate](request_view req, headers& hdr, body_view body) -> std::optional<response_with_headers>
+        {
+            if(auto denied = origin_gate(req, hdr, body))
+                return denied;
 
             if(m_authorize)
             {
@@ -1027,6 +1088,8 @@ public:
             },
             gate,
             cors);
+
+        attach_streamable(http, gate, origin_gate, cors);
     }
 
     [[nodiscard]] sse_transport& transport() noexcept
@@ -1060,6 +1123,196 @@ private:
         }
     }
 
+    void attach_streamable(
+        http::server& http,
+        const request_gate& gate,
+        const request_gate& origin_gate,
+        const std::function<bool(std::string_view)>& cors)
+    {
+        const auto pattern = m_streamable_path + "(\\?.*)?"s;
+
+        auto& post = http.post(pattern);
+        auto& get = http.get(pattern);
+        auto& destroy = http.destroy(pattern);
+        auto& options = http.options(pattern);
+
+        post.response(
+            "application/json"sv,
+            [this, gate, cors](request_view req, body_view body, headers& hdr)
+            {
+                return with_streamable_cors(handle_streamable_post(req, body, hdr, gate), hdr, cors);
+            });
+
+        get.response(
+            "text/plain"sv,
+            [gate, cors](request_view req, body_view body, headers& hdr)
+            {
+                if(gate)
+                {
+                    if(auto denied = gate(req, hdr, body))
+                        return with_streamable_cors(*denied, hdr, cors);
+                }
+                // OPS answers each request on the POST. A GET stream is optional.
+                return with_streamable_cors(make_response(status_method_not_allowed, "GET stream is not offered"s), hdr, cors);
+            });
+
+        destroy.response(
+            "text/plain"sv,
+            [this, gate, cors](request_view req, body_view body, headers& hdr)
+            {
+                if(gate)
+                {
+                    if(auto denied = gate(req, hdr, body))
+                        return with_streamable_cors(*denied, hdr, cors);
+                }
+                const auto sid = hdr.try_get("mcp-session-id"sv);
+                if(not sid or sid->empty())
+                    return with_streamable_cors(make_error_response(status_bad_request, "MCP-Session-Id is required"sv), hdr, cors);
+                if(not visible_session_id(*sid))
+                    return with_streamable_cors(make_error_response(status_bad_request, "MCP-Session-Id is invalid"sv), hdr, cors);
+                std::lock_guard lock{m_streamable_mutex};
+                drop_expired_sessions_locked();
+                if(m_streamable_sessions.erase(std::string{*sid}) == 0)
+                    return with_streamable_cors(make_error_response(status_not_found, "Could not find session"sv), hdr, cors);
+                return with_streamable_cors(make_response(status_no_content, ""s), hdr, cors);
+            });
+
+        options.response(
+            "text/plain"sv,
+            [origin_gate, cors](request_view req, body_view body, headers& hdr)
+            {
+                // Preflight carries Origin and Host, and no Authorization.
+                if(origin_gate)
+                {
+                    if(auto denied = origin_gate(req, hdr, body))
+                        return with_streamable_cors(*denied, hdr, cors);
+                }
+                headers out;
+                if(cors and hdr.contains("origin"s) and cors(hdr["origin"s]))
+                {
+                    out.set("Access-Control-Allow-Origin"sv, hdr["origin"s]);
+                    out.set("Vary"sv, "Origin"sv);
+                    out.set("Access-Control-Allow-Credentials"sv, "true"sv);
+                    out.set("Access-Control-Allow-Methods"sv, "GET, POST, DELETE, OPTIONS"sv);
+                    out.set("Access-Control-Allow-Headers"sv, "Accept, Authorization, Content-Type, MCP-Protocol-Version, MCP-Session-Id"sv);
+                    out.set("Access-Control-Expose-Headers"sv, session_id_header);
+                }
+                return make_response(status_no_content, ""s, std::move(out));
+            });
+    }
+
+    static response_with_headers with_streamable_cors(
+        response_with_headers response,
+        headers& req,
+        const std::function<bool(std::string_view)>& cors)
+    {
+        if(not cors or not req.contains("origin"s) or not cors(req["origin"s]))
+            return response;
+        auto [status, content, custom] = std::move(response);
+        auto out = custom.value_or(headers{});
+        out.set("Access-Control-Allow-Origin"sv, req["origin"s]);
+        out.set("Vary"sv, "Origin"sv);
+        out.set("Access-Control-Allow-Credentials"sv, "true"sv);
+        out.set("Access-Control-Expose-Headers"sv, session_id_header);
+        return make_response(status, std::move(content), std::move(out));
+    }
+
+    [[nodiscard]] response_with_headers handle_streamable_post(
+        request_view req,
+        body_view body,
+        headers& hdr,
+        const request_gate& gate)
+    {
+        if(gate)
+        {
+            if(auto denied = gate(req, hdr, body))
+                return *denied;
+        }
+
+        if(hdr.contains("content-type"s))
+        {
+            auto ct = hdr["content-type"s];
+            utils::ascii_to_lower(ct);
+            if(not ct.starts_with("application/json"sv))
+                return make_error_response(status_bad_request, "Content-Type must be application/json"sv);
+        }
+
+        const auto message = detail::trim_ws(body);
+        if(message.empty() or message.front() == '[')
+            return make_error_response(status_bad_request, "JSON-RPC body must be one object"sv);
+
+        const auto method = detail::json_string_field(message, "method"sv);
+        const auto session = hdr.try_get("mcp-session-id"sv);
+
+        // The version header belongs to requests after initialize. Initialize
+        // negotiates in the body, so a client that still names 2025-03-26 there
+        // is offered the latest version instead of a 400.
+        if(not (method and *method == "initialize"sv))
+        {
+            if(const auto version = hdr.try_get("mcp-protocol-version"sv))
+            {
+                if(not supported_protocol_version(*version) and *version != m_info.protocol_version)
+                    return make_error_response(status_bad_request, "Unsupported MCP-Protocol-Version"sv);
+            }
+        }
+
+        if(method and *method == "initialize"sv)
+        {
+            auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool, latest_protocol_version);
+            if(not reply)
+                return make_error_response(status_bad_request, "initialize requires a response"sv);
+            // A JSON-RPC error is not an InitializeResult. Do not open a session
+            // the client cannot use, and do not leave one it never received.
+            if(detail::find_key(*reply, "error"sv) or not detail::find_key(*reply, "result"sv))
+                return make_response(status_ok, std::move(*reply));
+            const auto id = make_session_id();
+            {
+                std::lock_guard lock{m_streamable_mutex};
+                drop_expired_sessions_locked();
+                if(m_streamable_limit != 0 and m_streamable_sessions.size() >= m_streamable_limit)
+                    return make_error_response(status_service_unavailable, "Streamable HTTP session limit reached"sv);
+                m_streamable_sessions[id] = streamable_session{std::string{latest_protocol_version}, std::chrono::steady_clock::now()};
+            }
+            headers out;
+            out.set(session_id_header, id);
+            return make_response(status_ok, std::move(*reply), std::move(out));
+        }
+
+        if(not session or session->empty())
+            return make_error_response(status_bad_request, "MCP-Session-Id is required"sv);
+        if(not visible_session_id(*session))
+            return make_error_response(status_bad_request, "MCP-Session-Id is invalid"sv);
+
+        {
+            std::lock_guard lock{m_streamable_mutex};
+            drop_expired_sessions_locked();
+            const auto it = m_streamable_sessions.find(std::string{*session});
+            if(it == m_streamable_sessions.end())
+                return make_error_response(status_not_found, "Could not find session"sv);
+            it->second.active += 1;
+            it->second.touched = std::chrono::steady_clock::now();
+        }
+
+        // A call longer than the idle limit must not look abandoned. Refresh
+        // the session when the call ends, including when the handler throws.
+        streamable_use use{this, std::string{*session}};
+
+        if(not method)
+        {
+            if(detail::find_key(message, "result"sv) or detail::find_key(message, "error"sv))
+                return make_response(status_accepted, ""s);
+            return make_error_response(status_bad_request, "JSON-RPC method is required"sv);
+        }
+
+        if(auto reply = handle_json_rpc(message, m_info, m_list_tools, m_call_tool))
+        {
+            headers out;
+            out.set(session_id_header, *session);
+            return make_response(status_ok, std::move(*reply), std::move(out));
+        }
+        return make_response(status_accepted, ""s);
+    }
+
     sse_transport m_transport;
     server_info m_info{};
     list_tools_fn m_list_tools;
@@ -1068,6 +1321,53 @@ private:
     std::vector<std::string> m_allowed_origins;
     bool m_dns_rebinding_protection = true;
     request_gate m_authorize;
+    struct streamable_session
+    {
+        std::string protocol_version;
+        std::chrono::steady_clock::time_point touched;
+        std::size_t active = 0;
+    };
+
+    struct streamable_use
+    {
+        server* owner;
+        std::string id;
+        ~streamable_use()
+        {
+            owner->finish_streamable_session(id);
+        }
+    };
+
+    void finish_streamable_session(const std::string& id)
+    {
+        std::lock_guard lock{m_streamable_mutex};
+        const auto it = m_streamable_sessions.find(id);
+        if(it == m_streamable_sessions.end())
+            return;
+        if(it->second.active > 0)
+            it->second.active -= 1;
+        it->second.touched = std::chrono::steady_clock::now();
+    }
+
+    void drop_expired_sessions_locked()
+    {
+        if(m_streamable_idle <= std::chrono::steady_clock::duration::zero())
+            return;
+        const auto now = std::chrono::steady_clock::now();
+        for(auto it = m_streamable_sessions.begin(); it != m_streamable_sessions.end();)
+        {
+            if(it->second.active == 0 and now - it->second.touched > m_streamable_idle)
+                it = m_streamable_sessions.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    std::string m_streamable_path = "/mcp"s;
+    mutable std::mutex m_streamable_mutex;
+    std::flat_map<std::string, streamable_session> m_streamable_sessions;
+    std::chrono::steady_clock::duration m_streamable_idle = std::chrono::minutes{30};
+    std::size_t m_streamable_limit = 1024;
 };
 
 } // namespace http::mcp
