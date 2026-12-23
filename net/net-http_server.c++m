@@ -1759,11 +1759,16 @@ private:
                         if(auto denied = ws_ctrl.m_gate(ws_req, hs))
                         {
                             auto [st, body, custom_h] = std::move(*denied);
-                            if(header_value_has_ctl(st))
+                            auto res_type = takeover_denial_content_type(custom_h);
+                            // Same control-character rule as ordinary routes. A gate
+                            // Content-Type is written on the server line, so CR/LF/NUL
+                            // would otherwise split the denial.
+                            if(header_value_has_ctl(st) or header_value_has_ctl(res_type))
                             {
                                 st = status_internal_server_error;
                                 body.clear();
                                 custom_h.reset();
+                                res_type = std::string{error_content_type};
                             }
                             const auto request_duration = duration_cast<milliseconds>(system_clock::now() - request_start).count();
                             net::slog << net::warning("HTTP_WEBSOCKET_REJECTED") << "websocket upgrade rejected from " << endpoint << ":" << port
@@ -1774,7 +1779,6 @@ private:
                                       << std::pair{"request_id", request_id}
                                       << std::pair{"duration_ms", request_duration}
                                       << net::flush;
-                            const auto res_type = takeover_denial_content_type(custom_h);
                             stream << "HTTP/1.1 " << st << net::crlf
                                    << "Date: " << date() << net::crlf
                                    << server_header()
@@ -1866,13 +1870,17 @@ private:
                             if(auto denied = sse_ctrl.m_gate(sse_req, hs))
                             {
                                 auto [st, body, custom_h] = std::move(*denied);
-                                if(header_value_has_ctl(st))
+                                auto res_type = takeover_denial_content_type(custom_h);
+                                // Same control-character rule as ordinary routes. A gate
+                                // Content-Type is written on the server line, so CR/LF/NUL
+                                // would otherwise split the denial.
+                                if(header_value_has_ctl(st) or header_value_has_ctl(res_type))
                                 {
                                     st = status_internal_server_error;
                                     body.clear();
                                     custom_h.reset();
+                                    res_type = std::string{error_content_type};
                                 }
-                                const auto res_type = takeover_denial_content_type(custom_h);
                                 stream << "HTTP/1.1 " << st << net::crlf
                                        << "Date: " << date() << net::crlf
                                        << server_header()

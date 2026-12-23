@@ -4040,6 +4040,61 @@ auto register_server_tests()
         };
     };
 
+    tester::bdd::scenario("SSE gate denial with CR in Content-Type is 500, [net]") = [] {
+        if(not network_tests_enabled()) return;
+
+        tester::bdd::given("An SSE gate that puts CR into Content-Type") = [] {
+            auto server = std::make_shared<http::server>();
+            server->timeout(std::chrono::seconds{1});
+            server->sse("/events")
+                .gate([](const http::request&, http::headers&) {
+                    http::headers h;
+                    h.set("content-type"sv, "text/plain\r\nX-Injected: yes"sv);
+                    return std::optional{http::make_response(http::status_forbidden, "denied"s, std::make_optional(std::move(h)))};
+                })
+                .sse([](http::sse::session&, const http::request&, http::headers&) {});
+
+            tester::bdd::when("A client opens the stream") = [server] {
+                auto headers_raw = std::make_shared<std::string>();
+
+                auto [server_thread, port, _http_listen_gate] = listen_ephemeral(server);
+                const auto port_s = std::to_string(port);
+
+                using namespace std::chrono_literals;
+                if(port != 0)
+                {
+                    try
+                    {
+                        auto stream = connect("127.0.0.1", port_s);
+                        stream.read_timeout(2s);
+                        stream << "GET /events HTTP/1.1" << net::crlf
+                               << "Host: 127.0.0.1:" << port_s << net::crlf
+                               << net::crlf << net::flush;
+                        auto line = std::string{};
+                        auto line_count = 0;
+                        while(line_count < 40 and stream and std::getline(stream, line))
+                        {
+                            *headers_raw += line + "\n";
+                            ++line_count;
+                            if(line.empty() or line == "\r")
+                                break;
+                        }
+                    }
+                    catch(...) {}
+                    server->stop();
+                }
+                if(server_thread.joinable())
+                    server_thread.join();
+
+                tester::bdd::then("The denial is a stock 500 and the injected line is absent") = [headers_raw] {
+                    check_contains(*headers_raw, "500");
+                    check_false(headers_raw->contains("X-Injected"sv));
+                    check_contains(*headers_raw, "Content-Type: text/plain; charset=utf-8");
+                };
+            };
+        };
+    };
+
     return true;
 }
 

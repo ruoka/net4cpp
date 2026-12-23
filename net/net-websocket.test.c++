@@ -912,6 +912,57 @@ auto register_websocket_tests()
             server_thread.join();
     };
 
+    tester::bdd::scenario("websocket gate denial with CR in Content-Type is 500, [net]") = [] {
+        if(not network_tests_enabled())
+            return;
+
+        auto server = std::make_shared<http::server>();
+        server->ws("/echo")
+            .gate([](const http::request&, http::headers&) {
+                http::headers h;
+                h.set("content-type"sv, "text/plain\r\nX-Injected: yes"sv);
+                return std::optional{http::make_response(http::status_forbidden, "denied"s, std::make_optional(std::move(h)))};
+            })
+            .ws([](std::string_view) {
+                return text_reply{};
+            });
+
+        using namespace std::chrono_literals;
+        auto [server_thread, port] = listen_ephemeral(server);
+        require_true(port != 0);
+        const auto port_s = std::to_string(port);
+        std::this_thread::sleep_for(50ms);
+
+        auto client = net::connect("127.0.0.1", port_s);
+        client.read_timeout(2s);
+        client << "GET /echo HTTP/1.1" << net::crlf
+               << "Host: 127.0.0.1:" << port_s << net::crlf
+               << "Upgrade: websocket" << net::crlf
+               << "Connection: Upgrade" << net::crlf
+               << "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" << net::crlf
+               << "Sec-WebSocket-Version: 13" << net::crlf
+               << net::crlf << net::flush;
+
+        auto headers_raw = ""s;
+        auto line = ""s;
+        auto line_count = 0;
+        while(line_count < 40 and client and std::getline(client, line))
+        {
+            headers_raw += line + "\n";
+            ++line_count;
+            if(line.empty() or line == "\r")
+                break;
+        }
+
+        check_contains(headers_raw, "500");
+        check_false(headers_raw.contains("X-Injected"sv));
+        check_contains(headers_raw, "Content-Type: text/plain; charset=utf-8");
+
+        server->stop();
+        if(server_thread.joinable())
+            server_thread.join();
+    };
+
     // Regression: Upgrade/Connection substring tokens must not switch protocols.
     tester::bdd::scenario("http server rejects substring WebSocket upgrade tokens, [net]") = [] {
         if(not network_tests_enabled())
