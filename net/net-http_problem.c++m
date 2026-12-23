@@ -1,0 +1,108 @@
+// Copyright (c) 2025-2026 Kaius Ruokonen. All rights reserved.
+// SPDX-License-Identifier: MIT
+// See the LICENSE file in the project root for full license text.
+
+export module net:http_problem;
+import :http_headers;
+import :http_server;
+import std;
+
+export namespace http {
+
+using namespace std::string_literals;
+using namespace std::string_view_literals;
+
+inline constexpr auto problem_content_type = "application/problem+json"sv;
+
+namespace detail
+{
+
+inline int problem_status_code(std::string_view status_line)
+{
+    auto code = 0;
+    std::from_chars(status_line.data(), status_line.data() + status_line.size(), code);
+    return code;
+}
+
+inline std::string_view problem_reason_phrase(std::string_view status_line)
+{
+    const auto space = status_line.find(' ');
+    if(space == std::string_view::npos)
+        return {};
+    return status_line.substr(space + 1);
+}
+
+constexpr bool reserved_problem_member(std::string_view name) noexcept
+{
+    return name == "type"sv or name == "title"sv or name == "status"sv
+        or name == "detail"sv or name == "instance"sv;
+}
+
+inline void append_json_member(std::string& body, std::string_view name, std::string_view json_value)
+{
+    body += ',';
+    body += '"';
+    body += json_escape_string(name);
+    body += "\":";
+    body += json_value;
+}
+
+} // namespace detail
+
+// RFC 9457 Problem Details (https://www.rfc-editor.org/rfc/rfc9457).
+// `type` is the caller's identifier: a short token or a URI. This builder
+// does not mint a catalogue. Extension values are JSON text (a quoted
+// string, a number, an object, or an array).
+struct problem_details
+{
+    std::string type{"about:blank"};
+    std::string title{};
+    status status{};
+    std::string detail{};
+    std::optional<std::string> instance{};
+    std::vector<std::pair<std::string, std::string>> extensions{};
+    std::optional<headers> extra_headers{};
+
+    void add_extension(std::string name, std::string_view string_value)
+    {
+        extensions.emplace_back(std::move(name), "\""s + detail::json_escape_string(string_value) + "\"");
+    }
+
+    void add_extension_json(std::string name, std::string json_value)
+    {
+        extensions.emplace_back(std::move(name), std::move(json_value));
+    }
+
+    [[nodiscard]] std::string body() const
+    {
+        const auto type_value = type.empty() ? "about:blank"s : type;
+        const auto title_value = title.empty() ? std::string{detail::problem_reason_phrase(status)} : title;
+        auto out = std::format(
+            R"({{"type":"{}","title":"{}","status":{},"detail":"{}"}})",
+            detail::json_escape_string(type_value),
+            detail::json_escape_string(title_value),
+            detail::problem_status_code(status),
+            detail::json_escape_string(detail));
+        // Drop the closing brace so optional members can follow.
+        out.pop_back();
+        if(instance)
+            detail::append_json_member(out, "instance"sv, "\""s + detail::json_escape_string(*instance) + "\"");
+        for(const auto& [name, json_value] : extensions)
+        {
+            if(detail::reserved_problem_member(name))
+                continue;
+            detail::append_json_member(out, name, json_value);
+        }
+        out += '}';
+        return out;
+    }
+
+    [[nodiscard]] operator response_with_headers() const
+    {
+        auto hdrs = extra_headers.value_or(headers{});
+        hdrs.set("content-type"sv, problem_content_type);
+        return make_response(status, body(), std::move(hdrs));
+    }
+};
+
+} // namespace http
