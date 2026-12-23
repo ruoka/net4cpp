@@ -45,12 +45,16 @@ auto register_middleware_tests()
                 auto [status1, content1, headers1] = wrapped(req_view, small_body_view, headers);
                 auto [status2, content2, headers2] = wrapped(req_view, large_body_view, headers);
                 
-                tester::bdd::then("Small body passes, large body is rejected") = [status1, content1, status2, content2] {
+                tester::bdd::then("Small body passes, large body is rejected") = [status1, content1, status2, content2, headers2] {
                     check_eq(status1, ::http::status_ok);
                     check_eq(content1, "OK"s);
                     check_eq(status2, ::http::status_payload_too_large);
-                    check_contains(content2, "exceeds maximum size");
-                    check_contains(content2, "100");
+                    check_eq(
+                        content2,
+                        R"json({"type":"payload-too-large","title":"Payload Too Large","status":413,"detail":"Request body exceeds maximum size (100 bytes)"})json"s);
+                    check_true(headers2.has_value());
+                    if(headers2.has_value())
+                        check_eq(std::string{headers2->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
                 };
             };
         };
@@ -105,12 +109,17 @@ auto register_middleware_tests()
                 auto [status1, content1, headers_opt1] = wrapped(req_view, empty_body, headers1);
                 auto [status2, content2, headers_opt2] = wrapped(req_view, empty_body, headers2);
                 
-                tester::bdd::then("Requests are rejected with 406") = [status1, content1, status2, content2] {
+                tester::bdd::then("Requests are rejected with 406") = [status1, content1, headers_opt1, status2, content2] {
                     check_eq(status1, ::http::status_not_acceptable);
-                    check_contains(content1, "Not Acceptable");
-                    check_contains(content1, "application/json");
+                    check_eq(
+                        content1,
+                        R"({"type":"not-acceptable","title":"Not Acceptable","status":406,"detail":"Not Acceptable: This resource only supports application/json content type"})"s);
+                    check_true(headers_opt1.has_value());
+                    if(headers_opt1.has_value())
+                        check_eq(std::string{headers_opt1->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
                     
                     check_eq(status2, ::http::status_not_acceptable);
+                    check_contains(content2, R"("type":"not-acceptable")");
                     check_contains(content2, "Not Acceptable");
                 };
             };
@@ -198,6 +207,7 @@ auto register_middleware_tests()
                     check_eq(content2, "OK"s);
                     
                     check_eq(status3, ::http::status_not_acceptable);
+                    check_contains(content3, R"("type":"not-acceptable")");
                     check_contains(content3, "text/xml");
                 };
             };
@@ -234,10 +244,11 @@ auto register_middleware_tests()
                     check_eq(status, ::http::status_unauthorized);
                     check_eq(
                         content,
-                        R"({"error":"Unauthorized","message":"Authentication required"})"s);
+                        R"({"type":"authentication-required","title":"Unauthorized","status":401,"detail":"Authentication required"})"s);
                     check_true(headers_opt.has_value());
                     if(headers_opt.has_value())
                     {
+                        check_eq(std::string{headers_opt->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
                         check_true(headers_opt.value().contains("www-authenticate"s));
                         check_contains(headers_opt.value()["www-authenticate"s], "Test Realm");
                     }
@@ -262,10 +273,13 @@ auto register_middleware_tests()
 
                 tester::bdd::then("WWW-Authenticate is a quoted-string without the CR") = [status, content, headers_opt] {
                     check_eq(status, ::http::status_unauthorized);
-                    check_eq(content, R"({"error":"Unauthorized","message":"Authentication required"})"s);
+                    check_eq(content, R"({"type":"authentication-required","title":"Unauthorized","status":401,"detail":"Authentication required"})"s);
                     check_true(headers_opt.has_value());
                     if(headers_opt.has_value())
+                    {
+                        check_eq(std::string{headers_opt->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
                         check_eq(headers_opt.value()["www-authenticate"s], "Basic realm=\"a\\\"b\\\\c\""s);
+                    }
                 };
             };
         };
@@ -360,11 +374,14 @@ auto register_middleware_tests()
                 
                 auto [status, content, headers_opt] = wrapped(req_view, empty_body, headers);
                 
-                tester::bdd::then("Request is rejected with 401") = [status, content] {
+                tester::bdd::then("Request is rejected with 401") = [status, content, headers_opt] {
                     check_eq(status, ::http::status_unauthorized);
                     check_eq(
                         content,
-                        R"({"error":"Unauthorized","message":"Authentication required"})"s);
+                        R"({"type":"authentication-required","title":"Unauthorized","status":401,"detail":"Authentication required"})"s);
+                    check_true(headers_opt.has_value());
+                    if(headers_opt.has_value())
+                        check_true(headers_opt.value().contains("www-authenticate"s));
                 };
             };
         };
@@ -848,11 +865,15 @@ auto register_middleware_tests()
                 
                 tester::bdd::then("Request is rejected with 429") = [status, content, headers_opt] {
                     check_eq(status, ::http::status_too_many_requests);
-                    check_true(content.find("Too Many Requests") != std::string::npos);
+                    check_eq(
+                        content,
+                        R"({"type":"too-many-requests","title":"Too Many Requests","status":429,"detail":"Too Many Requests: Rate limit exceeded. Maximum 2 requests per 60 seconds."})"s);
                     check_true(headers_opt.has_value());
                     if(headers_opt.has_value())
                     {
+                        check_eq(std::string{headers_opt->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
                         check_true(headers_opt.value().contains("retry-after"s));
+                        check_eq(headers_opt.value()["retry-after"s], "60"s);
                     }
                 };
             };
@@ -961,12 +982,28 @@ auto register_middleware_tests()
                 check_false(status_for("http://localhost"sv).has_value());
             };
 
-            tester::bdd::then("Missing, foreign and look-alike Origins get 403") = [status_for] {
+            tester::bdd::then("Missing, foreign and look-alike Origins get 403") = [gate, status_for] {
                 check_eq(status_for(std::nullopt).value_or(""s), ::http::status_forbidden);
                 check_eq(status_for("null"sv).value_or(""s), ::http::status_forbidden);
                 check_eq(status_for("https://evil.example"sv).value_or(""s), ::http::status_forbidden);
                 check_eq(status_for("https://app.example.evil.example"sv).value_or(""s), ::http::status_forbidden);
                 check_eq(status_for("http://localhost.evil.example"sv).value_or(""s), ::http::status_forbidden);
+
+                auto hdr = ::http::headers{};
+                hdr.set("origin"sv, "https://evil.example"sv);
+                auto denied = gate("/events"sv, hdr);
+                check_true(denied.has_value());
+                if(denied.has_value())
+                {
+                    const auto [status, content, headers_opt] = *denied;
+                    check_eq(status, ::http::status_forbidden);
+                    check_eq(
+                        content,
+                        R"({"type":"forbidden","title":"Forbidden","status":403,"detail":"Invalid Origin header"})"s);
+                    check_true(headers_opt.has_value());
+                    if(headers_opt.has_value())
+                        check_eq(std::string{headers_opt->try_get("content-type"sv).value_or(""sv)}, "application/problem+json"s);
+                }
             };
         };
     };

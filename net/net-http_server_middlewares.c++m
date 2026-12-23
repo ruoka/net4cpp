@@ -5,9 +5,32 @@
 export module net:http_server_middlewares;
 import std;
 import :http_headers;
+import :http_problem;
 import :http_server;
 import :utils;
 import :uuid;
+
+// Short type tokens for middleware problem details. Title stays the HTTP
+// reason phrase. Tokens are not URIs.
+namespace http::middleware
+{
+
+inline auto middleware_problem(
+    std::string_view type,
+    status status_code,
+    std::string_view detail,
+    std::optional<headers> extra_headers = std::nullopt)
+    -> response_with_headers
+{
+    return problem_details{
+        .type = std::string{type},
+        .status = std::move(status_code),
+        .detail = std::string{detail},
+        .extra_headers = std::move(extra_headers),
+    };
+}
+
+} // namespace http::middleware
 
 export namespace http
 {
@@ -147,9 +170,9 @@ inline auto authentication_middleware(
                 // Return 401 Unauthorized with WWW-Authenticate header
                 auto error_headers = headers{};
                 error_headers.set("www-authenticate"s, quoted_basic_realm(realm));
-                return make_error_response(
+                return middleware_problem(
+                    "authentication-required"sv,
                     status_unauthorized,
-                    "Unauthorized"sv,
                     "Authentication required"sv,
                     std::make_optional(error_headers));
             }
@@ -170,10 +193,9 @@ inline auto body_size_validation_middleware(std::size_t max_size)
         {
             if(body.size() > max_size)
             {
-                // Return standardized error response
                 using namespace std::string_literals;
                 auto error_message = "Request body exceeds maximum size ("s + std::to_string(max_size) + " bytes)"s;
-                return make_error_response(status_payload_too_large, error_message, std::optional<headers>{});
+                return middleware_problem("payload-too-large"sv, status_payload_too_large, error_message);
             }
             return next(req, body, hdr);
         };
@@ -212,7 +234,7 @@ inline auto accept_validation_middleware(std::string_view required_content_type 
             {
                 using namespace std::string_literals;
                 auto error_message = "Not Acceptable: This resource only supports "s + required_content_type + " content type"s;
-                return make_error_response(status_not_acceptable, error_message, std::optional<headers>{});
+                return middleware_problem("not-acceptable"sv, status_not_acceptable, error_message);
             }
             return next(req, body, hdr);
         };
@@ -349,7 +371,6 @@ inline auto rate_limiting_middleware(
             // Check rate limit
             if(not limiter->check_limit(key, max_requests, window_seconds))
             {
-                // Rate limit exceeded - use standardized error response
                 auto error_message = std::format(
                     "Too Many Requests: Rate limit exceeded. Maximum {} requests per {} seconds.",
                     max_requests,
@@ -357,7 +378,11 @@ inline auto rate_limiting_middleware(
                 );
                 auto error_headers = headers{};
                 error_headers.set("retry-after"s, std::to_string(window_seconds.count()));
-                return make_error_response(status_too_many_requests, error_message, std::make_optional(error_headers));
+                return middleware_problem(
+                    "too-many-requests"sv,
+                    status_too_many_requests,
+                    error_message,
+                    std::make_optional(error_headers));
             }
 
             return next(req, body, hdr);
@@ -527,7 +552,7 @@ inline auto origin_gate(std::vector<std::string> allowed_origins)
         {
             if(const auto origin = hdr.try_get("origin"sv); origin and value_allowed(*origin, allowed))
                 return std::nullopt;
-            return make_error_response(status_forbidden, "Invalid Origin header"sv);
+            return middleware_problem("forbidden"sv, status_forbidden, "Invalid Origin header"sv);
         }};
 }
 
