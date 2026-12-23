@@ -178,6 +178,7 @@ inline bool accepts_json(const headers& hdr)
     const auto accept_value = hdr["accept"s];
     return accept_value.contains("*/*"sv) or 
            accept_value.contains("application/json"sv) or
+           accept_value.contains("application/problem+json"sv) or
            accept_value.contains("application/*"sv);
 }
 

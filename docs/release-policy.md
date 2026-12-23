@@ -2,7 +2,7 @@
 
 ## Current status: v3.6.0
 
-Unreleased after v3.6.0: `http::mcp::server` also serves Streamable HTTP on `POST /mcp`. Initialize returns `MCP-Session-Id`, and later calls send that header. The legacy HTTP+SSE routes stay. Streamable HTTP speaks `2025-06-18` and `2025-11-25`. An SSE initialize that names another version still receives the configured version.
+Unreleased after v3.6.0: `http::mcp::server` also serves Streamable HTTP on `POST /mcp`. Initialize returns `MCP-Session-Id`, and later calls send that header. The legacy HTTP+SSE routes stay. Streamable HTTP speaks `2025-06-18` and `2025-11-25`. An SSE initialize that names another version still receives the configured version. `http::problem_details` writes an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document (`type`, `title`, `status`, `detail`, optional `instance`, extensions, and `Content-Type: application/problem+json`). `http::make_error_response` still writes `{"error","message"}`. `accepts_json` treats `application/problem+json` as JSON.
 
 **[`v3.6.0`](https://github.com/ruoka/net4cpp/releases/tag/v3.6.0)** (17 December 2026)
 carries a W3C traceparent on slog and on HTTP. A request adopts a traceparent or
@@ -53,7 +53,7 @@ Clang 21 Dev Container commit and that tester pin. No cryptic SemVer bump.
 
 | Surface | Contract |
 |---------|----------|
-| `import net;` | Partitions re-exported by the net module (sockets, HTTP server/client pieces, middleware, SSE, MCP transport, structured log stream, etc.) as used by CI and the README examples |
+| `import net;` | Partitions re-exported by the net module (sockets, HTTP server/client pieces, middleware, SSE, MCP transport, structured log stream, etc.) as used by CI and the README examples. `http::problem_details` is the RFC 9457 builder. |
 | Build / test | `./tools/CB.sh` with project tag `[net]`; `NET_DISABLE_NETWORK_TESTS` as documented |
 
 Private implementation details, spike/experimental notes in the README, and nested tester
@@ -63,10 +63,14 @@ Some exported types are visible only so code can name them. Their documented use
 the contract, not their representation:
 
 - `http::response_with_headers` (and its alias `http::response`): create with
-  `http::make_response` / `http::make_error_response`; read with a structured binding
+  `http::make_response` / `http::make_error_response` / `http::problem_details`; read with a structured binding
   `auto [status, content, headers] = ...`. That it is a `std::tuple`, brace
   construction, `std::get` and `std::tie` are not covered and may change in a minor
   release.
+- `http::problem_details`: RFC 9457 builder. Writes `type`, `title`, `status`,
+  `detail`, optional `instance`, caller extensions, and
+  `Content-Type: application/problem+json`. The JSON `status` matches the HTTP
+  status. Type tokens stay with the caller.
 
 ## Versioning
 

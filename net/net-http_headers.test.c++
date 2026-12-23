@@ -189,5 +189,32 @@ auto register_malformed_headers_tests()
     return true;
 }
 
+auto register_accepts_json_tests()
+{
+    test_case("accepts_json treats application/problem+json as JSON, [net][http-headers]") = [] {
+        http::headers none;
+        check_true(http::accepts_json(none));
+
+        http::headers json;
+        json.set("accept"sv, "application/json"sv);
+        check_true(http::accepts_json(json));
+
+        http::headers problem;
+        problem.set("accept"sv, "application/problem+json"sv);
+        check_true(http::accepts_json(problem));
+
+        http::headers mixed;
+        mixed.set("accept"sv, "text/plain, application/problem+json"sv);
+        check_true(http::accepts_json(mixed));
+
+        http::headers plain;
+        plain.set("accept"sv, "text/plain"sv);
+        check_false(http::accepts_json(plain));
+    };
+
+    return true;
+}
+
 const auto _access = register_header_access_tests();
+const auto _accepts = register_accepts_json_tests();
 const auto _ = register_malformed_headers_tests();

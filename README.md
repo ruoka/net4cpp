@@ -127,7 +127,13 @@ unchanged.
 
 Return a response with `http::make_response(status, content, headers)` or
 `http::make_error_response(status, error, message)`, using the `http::status_*`
-constants. Read one with a structured binding, `auto [status, content, headers] = ...`.
+constants. `http::problem_details` writes an
+[RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem document: `type`,
+`title`, `status`, `detail`, optional `instance`, extension members, and
+`Content-Type: application/problem+json`. The JSON `status` matches the HTTP
+status. `type` is the caller's identifier; this library does not mint a
+catalogue. `make_error_response` still writes `{"error","message"}`. Read a
+response with a structured binding, `auto [status, content, headers] = ...`.
 The response type is exported only so code can name it; brace construction,
 `std::get` and `std::tie` are not part of the API.
 
