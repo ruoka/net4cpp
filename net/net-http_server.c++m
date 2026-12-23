@@ -1284,6 +1284,23 @@ private:
         }
     }
 
+    // A gate may set Content-Type (e.g. application/problem+json). Takeover
+    // denials write Content-Type themselves, so the custom copy must replace
+    // the controller type instead of appearing as a second field.
+    std::string takeover_denial_content_type(std::optional<headers>& custom_h) const
+    {
+        auto res_type = m_content_type;
+        if(custom_h.has_value())
+        {
+            if(const auto override_type = custom_h->try_get("content-type"sv))
+            {
+                res_type = std::string{*override_type};
+                custom_h->erase("content-type"sv);
+            }
+        }
+        return res_type;
+    }
+
     // Expect is a comma-separated list. Only 100-continue is understood.
     enum class expect_kind { absent, continue_ok, unsupported };
 
@@ -1757,6 +1774,7 @@ private:
                                       << std::pair{"request_id", request_id}
                                       << std::pair{"duration_ms", request_duration}
                                       << net::flush;
+                            const auto res_type = takeover_denial_content_type(custom_h);
                             stream << "HTTP/1.1 " << st << net::crlf
                                    << "Date: " << date() << net::crlf
                                    << server_header()
@@ -1767,7 +1785,7 @@ private:
                             {
                                 stream << "X-Frame-Options: DENY" << net::crlf;
                             }
-                            stream << "Content-Type: " << m_content_type << net::crlf
+                            stream << "Content-Type: " << res_type << net::crlf
                                    << "Content-Length: " << body.size() << net::crlf
                                    << "Connection: close" << net::crlf;
                             if(custom_h.has_value())
@@ -1854,6 +1872,7 @@ private:
                                     body.clear();
                                     custom_h.reset();
                                 }
+                                const auto res_type = takeover_denial_content_type(custom_h);
                                 stream << "HTTP/1.1 " << st << net::crlf
                                        << "Date: " << date() << net::crlf
                                        << server_header()
@@ -1864,7 +1883,7 @@ private:
                                 {
                                     stream << "X-Frame-Options: DENY" << net::crlf;
                                 }
-                                stream << "Content-Type: " << m_content_type << net::crlf
+                                stream << "Content-Type: " << res_type << net::crlf
                                        << "Content-Length: " << body.size() << net::crlf
                                        << "Connection: close" << net::crlf;
                                 // Same filter as normal responses (#50): gate deny

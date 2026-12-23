@@ -23,6 +23,7 @@ namespace {
 using tester::assertions::check_eq;
 using tester::assertions::check_false;
 using tester::assertions::check_true;
+using tester::assertions::check_contains;
 using tester::assertions::require_true;
 
 inline bool network_tests_enabled()
@@ -840,7 +841,7 @@ auto register_websocket_tests()
         const auto port_s = std::to_string(port);
         std::this_thread::sleep_for(50ms);
 
-        auto status_of = [&](std::string_view origin) {
+        auto exchange = [&](std::string_view origin) {
             auto client = net::connect("127.0.0.1", port_s);
             client.read_timeout(2s);
             client << "GET /echo HTTP/1.1" << net::crlf
@@ -853,15 +854,58 @@ auto register_websocket_tests()
                 client << "Origin: " << origin << net::crlf;
             client << net::crlf << net::flush;
 
-            auto version = ""s;
+            auto status_line = ""s;
+            std::getline(client, status_line);
+            if(not status_line.empty() and status_line.back() == '\r')
+                status_line.pop_back();
             auto status_code = ""s;
-            client >> version >> status_code;
-            return status_code;
+            if(const auto space1 = status_line.find(' '); space1 != std::string::npos)
+            {
+                const auto rest = status_line.substr(space1 + 1);
+                const auto space2 = rest.find(' ');
+                status_code = space2 == std::string::npos ? rest : rest.substr(0, space2);
+            }
+            auto headers_raw = ""s;
+            auto line = ""s;
+            while(client and std::getline(client, line))
+            {
+                if(not line.empty() and line.back() == '\r')
+                    line.pop_back();
+                if(line.empty())
+                    break;
+                headers_raw += line;
+                headers_raw += '\n';
+            }
+            auto body = ""s;
+            if(status_code == "403")
+            {
+                while(client and std::getline(client, line))
+                {
+                    body += line;
+                    body += '\n';
+                }
+            }
+            return std::tuple{status_code, headers_raw, body};
         };
 
-        check_eq(status_of(""), "403"s);
-        check_eq(status_of("http://localhost.evil.example"), "403"s);
-        check_eq(status_of("http://localhost:3000"), "101"s);
+        const auto [missing_status, missing_headers, missing_body] = exchange("");
+        const auto [foreign_status, foreign_headers, foreign_body] = exchange("http://localhost.evil.example");
+        const auto [allowed_status, allowed_headers, allowed_body] = exchange("http://localhost:3000");
+        check_eq(missing_status, "403"s);
+        check_eq(foreign_status, "403"s);
+        check_eq(allowed_status, "101"s);
+        check_contains(missing_headers, "Content-Type: application/problem+json");
+        check_false(missing_headers.contains("Content-Type: text/plain"sv));
+        auto content_type_lines = 0;
+        for(const auto line : std::string_view{missing_headers} | std::views::split('\n'))
+        {
+            if(std::string_view{line}.starts_with("Content-Type:"))
+                ++content_type_lines;
+        }
+        check_eq(content_type_lines, 1);
+        check_contains(missing_body, R"("type":"forbidden")");
+        check_contains(foreign_headers, "Content-Type: application/problem+json");
+        check_contains(foreign_body, R"("detail":"Invalid Origin header")");
 
         server->stop();
         if(server_thread.joinable())

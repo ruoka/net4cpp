@@ -3970,6 +3970,76 @@ auto register_server_tests()
         };
     };
 
+    tester::bdd::scenario("SSE origin_gate denial writes one problem Content-Type, [net]") = [] {
+        if(not network_tests_enabled()) return;
+
+        tester::bdd::given("An SSE route gated by origin_gate") = [] {
+            auto server = std::make_shared<http::server>();
+            server->timeout(std::chrono::seconds{1});
+            server->sse("/events")
+                .gate(http::middleware::origin_gate({"http://localhost:*"s}))
+                .sse([](http::sse::session&, const http::request&, http::headers&) {});
+
+            tester::bdd::when("A client opens the stream with a foreign Origin") = [server] {
+                auto status = std::make_shared<std::string>();
+                auto headers_raw = std::make_shared<std::string>();
+                auto body = std::make_shared<std::string>();
+
+                auto [server_thread, port, _http_listen_gate] = listen_ephemeral(server);
+                const auto port_s = std::to_string(port);
+
+                using namespace std::chrono_literals;
+                if(port != 0)
+                {
+                    try
+                    {
+                        auto stream = connect("127.0.0.1", port_s);
+                        stream.read_timeout(2s);
+                        stream << "GET /events HTTP/1.1" << net::crlf
+                               << "Host: 127.0.0.1:" << port_s << net::crlf
+                               << "Origin: https://evil.example" << net::crlf
+                               << net::crlf << net::flush;
+                        *status = read_status(stream);
+                        auto line = std::string{};
+                        while(stream and std::getline(stream, line))
+                        {
+                            if(not line.empty() and line.back() == '\r')
+                                line.pop_back();
+                            if(line.empty())
+                                break;
+                            *headers_raw += line;
+                            *headers_raw += '\n';
+                        }
+                        while(stream and std::getline(stream, line))
+                        {
+                            *body += line;
+                            *body += '\n';
+                        }
+                    }
+                    catch(...) {}
+                    server->stop();
+                }
+                if(server_thread.joinable())
+                    server_thread.join();
+
+                tester::bdd::then("The denial is problem details with a single Content-Type") = [status, headers_raw, body] {
+                    check_eq(*status, "403");
+                    check_contains(*headers_raw, "Content-Type: application/problem+json");
+                    check_false(headers_raw->contains("Content-Type: text/plain"sv));
+                    auto content_type_lines = 0;
+                    for(const auto line : std::string_view{*headers_raw} | std::views::split('\n'))
+                    {
+                        if(std::string_view{line}.starts_with("Content-Type:"))
+                            ++content_type_lines;
+                    }
+                    check_eq(content_type_lines, 1);
+                    check_contains(*body, R"("type":"forbidden")");
+                    check_contains(*body, R"("detail":"Invalid Origin header")");
+                };
+            };
+        };
+    };
+
     return true;
 }
 
