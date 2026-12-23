@@ -132,7 +132,8 @@ constants. `http::problem_details` writes an
 `title`, `status`, `detail`, optional `instance`, extension members, and
 `Content-Type: application/problem+json`. The JSON `status` matches the HTTP
 status. `type` is the caller's identifier; this library does not mint a
-catalogue. `make_error_response` still writes `{"error","message"}`. Read a
+catalogue. Built-in middleware and MCP HTTP failures use that builder.
+`make_error_response` still writes `{"error","message"}`. Read a
 response with a structured binding, `auto [status, content, headers] = ...`.
 The response type is exported only so code can name it; brace construction,
 `std::get` and `std::tie` are not part of the API.
@@ -161,11 +162,11 @@ server-wide `use(...)`, so build the list once and wrap each route with it.
 
 | Middleware | Does |
 |------------|------|
-| `authentication_middleware(is_public, validate)` | `401` unless the path is public or `Authorization` validates |
-| `body_size_validation_middleware(max)` | `413` for larger bodies |
-| `accept_validation_middleware(type)` | `406` when `Accept` excludes `type` |
+| `authentication_middleware(is_public, validate)` | `401` problem details unless the path is public or `Authorization` validates; keeps `WWW-Authenticate` |
+| `body_size_validation_middleware(max)` | `413` problem details for larger bodies |
+| `accept_validation_middleware(type)` | `406` problem details when `Accept` excludes `type` |
 | `correlation_id_middleware()` | Adds `x-correlation-id` to the request headers when missing |
-| `rate_limiting_middleware(max, window, key)` | `429` past `max` requests per `window` and key |
+| `rate_limiting_middleware(max, window, key)` | `429` problem details past `max` requests per `window` and key; keeps `Retry-After` |
 | `cors_middleware(allowed_origin)` | Answers preflight and adds CORS headers for allowed origins |
 | `metrics_middleware()` | Prometheus counters and latency; answers `GET /metrics` |
 
@@ -309,7 +310,7 @@ without the query, and `capture(n)` follows that.
 Middlewares do not wrap takeovers, and browsers send cookies on cross-site
 `EventSource` requests without a preflight, so check `Origin` in a gate.
 `http::middleware::origin_gate(origins)` rejects a missing or unlisted `Origin` with
-`403`; install it only on routes browsers use. `.cors(allow)` reflects an allowed
+`403` problem details; install it only on routes browsers use. `.cors(allow)` reflects an allowed
 `Origin` on the response head.
 
 ```cpp
